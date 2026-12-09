@@ -36,6 +36,16 @@ $ARGS  </array>
 </plist>
 PLIST
 
-launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
-launchctl bootstrap "gui/$(id -u)" "$PLIST"
+DOMAIN="gui/$(id -u)"
+launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
+# bootout returns before launchd has removed the job; bootstrapping the same
+# label too early fails with "Input/output error".
+i=0
+while launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1 && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+i=0
+until launchctl bootstrap "$DOMAIN" "$PLIST"; do
+  i=$((i + 1))
+  [ $i -ge 5 ] && { echo "launchctl bootstrap failed" >&2; exit 1; }
+  sleep 1
+done
 echo "installed $PLIST; logs in $LOG_DIR/daemon.log; API on http://127.0.0.1:8787"

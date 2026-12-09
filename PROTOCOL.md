@@ -1,4 +1,4 @@
-# reTerminal USB display protocol (v1, firmware 0.2.0)
+# reTerminal USB display protocol (v1, firmware 0.2.1)
 
 Transport: USB-C → CH340C → ESP32-S3 UART0, 1,000,000 baud, 8N1, no flow control. Measured on macOS: 921600 garbles (CH340C divisor error); 2,000,000 drops device-to-host bytes in the macOS driver; 1,000,000 passed 160/160 replies and 40/40 raw 48 KB uploads.
 Open the port with DTR and RTS both asserted (or left at the driver default).

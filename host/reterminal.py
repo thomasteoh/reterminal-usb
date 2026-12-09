@@ -154,9 +154,15 @@ class Device:
             frame = self._parse()
             if frame:
                 return frame
-            if time.monotonic() > deadline:
+            # Drain whatever has already arrived before looking at the
+            # deadline, so read_frame(0) is a working non-blocking poll.
+            waiting = self.ser.in_waiting
+            if waiting:
+                self._buf += self.ser.read(waiting)
+                continue
+            if time.monotonic() >= deadline:
                 return None
-            chunk = self.ser.read(max(1, self.ser.in_waiting))
+            chunk = self.ser.read(1)  # blocks up to ser.timeout
             if chunk:
                 self._buf += chunk
 

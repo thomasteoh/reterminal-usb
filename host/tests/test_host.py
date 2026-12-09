@@ -155,6 +155,55 @@ class Framing(unittest.TestCase):
         self.assertEqual(r["refresh"], 2)
 
 
+class ReadFrame(unittest.TestCase):
+    def test_zero_timeout_still_reads_waiting_bytes(self):
+        d = fake_device()
+        d.ser.inbox += frame(rt.T_EVENT_BUTTON, 0, bytes([0, 0, 50, 0]))
+        f = d.read_frame(0)
+        self.assertIsNotNone(f, "read_frame(0) must drain bytes already waiting")
+        self.assertEqual(f.type, rt.T_EVENT_BUTTON)
+
+    def test_zero_timeout_returns_none_when_idle(self):
+        self.assertIsNone(fake_device().read_frame(0))
+
+
+class WorkerRestore(unittest.TestCase):
+    class Dev:
+        def __init__(self):
+            self.draws = []
+            self.events = __import__("collections").deque()
+        def draw_bits(self, bits, *a, **kw):
+            self.draws.append((len(bits), kw.get("mode")))
+
+    def worker(self):
+        w = daemon.DeviceWorker(None, 1000000, state_file=None)
+        w.dev = self.Dev()
+        return w
+
+    def test_online_with_no_content_still_clears_banner(self):
+        w = self.worker()
+        w._handle_unsolicited(rt.Frame(rt.T_ONLINE, 0, b""))
+        self.assertEqual(w.dev.draws, [(48000, rt.MODE_FULL)])
+
+    def test_reboot_with_no_content_does_not_redraw(self):
+        w = self.worker()
+        w._restore()
+        self.assertEqual(w.dev.draws, [])
+
+    def test_short_button_payload_is_ignored(self):
+        w = self.worker()
+        q = w.subscribe()
+        w._handle_unsolicited(rt.Frame(rt.T_EVENT_BUTTON, 0, b"\x00"))
+        self.assertTrue(q.empty())
+
+    def test_button_event_published(self):
+        w = self.worker()
+        q = w.subscribe()
+        w._handle_unsolicited(rt.Frame(rt.T_EVENT_BUTTON, 0, bytes([2, 1, 0xE8, 0x03])))
+        ev = q.get_nowait()
+        self.assertEqual((ev["key"], ev["long"], ev["ms"]), ("left", True, 1000))
+
+
 # ---- daemon HTTP API with a fake worker ----------------------------------
 
 class FakeWorker:
@@ -208,8 +257,9 @@ class DaemonApi(unittest.TestCase):
         self.addCleanup(srv.shutdown)
         return f"http://127.0.0.1:{srv.server_address[1]}"
 
-    def call(self, url, data=None, ctype="application/json"):
-        req = urllib.request.Request(url, data=data, headers={"Content-Type": ctype}, method="POST" if data is not None else "GET")
+    def call(self, url, data=None, ctype="application/json", headers=None):
+        h = {"Content-Type": ctype, **(headers or {})}
+        req = urllib.request.Request(url, data=data, headers=h, method="POST" if data is not None else "GET")
         try:
             with urllib.request.urlopen(req, timeout=5) as r:
                 return r.status, r.read()
@@ -249,6 +299,26 @@ class DaemonApi(unittest.TestCase):
         code, body = self.call(base + "/screen.png")
         self.assertEqual(code, 200)
         self.assertEqual(Image.open(io.BytesIO(body)).size, (rt.W, rt.H))
+
+    def test_cross_origin_post_refused(self):
+        w = FakeWorker(); base = self.serve(w)
+        code, _ = self.call(base + "/screen", png_bytes(), headers={"Origin": "https://evil.example"})
+        self.assertEqual(code, 403)
+        self.assertEqual(w.draws, [])
+
+    def test_same_origin_post_allowed(self):
+        base = self.serve(FakeWorker())
+        self.assertEqual(self.call(base + "/screen", png_bytes(), headers={"Origin": base})[0], 200)
+
+    def test_dns_rebinding_host_refused(self):
+        base = self.serve(FakeWorker())
+        self.assertEqual(self.call(base + "/screen.png", headers={"Host": "attacker.example:8787"})[0], 403)
+
+    def test_html_rejects_non_http_urls(self):
+        base = self.serve(FakeWorker())
+        code, body = self.call(base + "/html", json.dumps({"url": "file:///etc/passwd"}).encode())
+        self.assertEqual(code, 400)
+        self.assertIn(b"http", body)
 
     def test_unknown_route_404(self):
         base = self.serve(FakeWorker())
@@ -323,6 +393,16 @@ class Bridge(unittest.TestCase):
         b, _ = self.make(MockByos(register=False))
         self.assertFalse(b.setup())
         self.assertIsNone(b.api_key)
+
+    def test_server_error_does_not_change_reported_refresh_rate(self):
+        server = MockByos()
+        b, _ = self.make(server)
+        b.setup()
+        b.poll(b.refresh_rate)
+        self.assertEqual(b.refresh_rate, 600)
+        b.api_key = "stale"           # 401 -> backoff of 1 s
+        self.assertEqual(b.poll(b.refresh_rate), 1)
+        self.assertEqual(b.refresh_rate, 600)
 
     def test_rejected_key_triggers_resetup(self):
         b, _ = self.make(MockByos())

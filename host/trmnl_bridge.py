@@ -48,6 +48,7 @@ class TrmnlBridge(threading.Thread):
         self.http_timeout = http_timeout
         self.api_key: str | None = self._load_state().get("api_key")
         self.last_filename: str | None = None
+        self.refresh_rate = 900  # last rate the server gave; sent back as Refresh-Rate
         self.wake = threading.Event()
         self.stop = threading.Event()
 
@@ -106,7 +107,8 @@ class TrmnlBridge(threading.Thread):
         return False
 
     def poll(self, refresh_rate: int) -> int:
-        """One /api/display round. Returns seconds until the next poll."""
+        """One /api/display round. Returns seconds until the next poll.
+        A successful response also updates self.refresh_rate."""
         code, body = self._get("/api/display", {
             "ID": self._mac(), "Access-Token": self.api_key, "Refresh-Rate": refresh_rate,
             "Battery-Voltage": self._battery_v(), "FW-Version": FW_VERSION, "Model": MODEL,
@@ -125,12 +127,13 @@ class TrmnlBridge(threading.Thread):
         if status == 202:
             log.info("device not registered yet on %s (MAC %s)", self.base, self._mac())
             return FAST_POLL_S
-        rate = int(data.get("refresh_rate") or refresh_rate)
+        rate = max(MIN_REFRESH_S, min(int(data.get("refresh_rate") or refresh_rate), MAX_REFRESH_S))
+        self.refresh_rate = rate
         image_url, filename = data.get("image_url") or "", data.get("filename") or image_url
         if image_url and filename != self.last_filename:
             self._show(image_url)
             self.last_filename = filename
-        return max(MIN_REFRESH_S, min(rate, MAX_REFRESH_S))
+        return rate
 
     def _show(self, image_url: str):
         code, body = self._get(image_url, {"ID": self._mac(), "Access-Token": self.api_key})
@@ -151,7 +154,6 @@ class TrmnlBridge(threading.Thread):
 
     def run(self):
         threading.Thread(target=self._on_button, args=(self.worker.subscribe(),), daemon=True).start()
-        refresh = 900
         while not self.stop.is_set():
             wait = FAST_POLL_S
             try:
@@ -160,8 +162,8 @@ class TrmnlBridge(threading.Thread):
                 if not self.api_key and not self.setup():
                     wait = FAST_POLL_S
                 else:
-                    wait = self.poll(refresh) if self.api_key else 1
-                    refresh = wait
+                    # Backoff waits never feed back into the reported refresh rate.
+                    wait = self.poll(self.refresh_rate) if self.api_key else 1
             except Exception as e:  # noqa: BLE001 - keep polling through server/network errors
                 log.warning("trmnl poll error: %s", e)
             self.wake.wait(wait)

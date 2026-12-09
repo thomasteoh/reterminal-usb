@@ -11,7 +11,7 @@
 #include <Fonts/FreeSansBold18pt7b.h>
 #include <Fonts/FreeSans12pt7b.h>
 
-#define FW_VERSION "0.2.0"
+#define FW_VERSION "0.2.1"
 #define PROTO_VERSION 1
 
 #ifndef LINK_BAUD
@@ -290,8 +290,11 @@ static void drawOfflineBanner() {
   char text[96] = "USB host offline";
   struct tm tmv; bool valid = false;
   if (readRtc(tmv, valid) && valid) {
-    int mins = ((tmv.tm_hour * 60 + tmv.tm_min + utcOffsetMin) % 1440 + 1440) % 1440;
-    snprintf(text, sizeof(text), "USB host offline since %02d:%02d", mins / 60, mins % 60);
+    // The banner is drawn offline_after_s after the host went quiet: back-date it.
+    long secs = tmv.tm_hour * 3600L + tmv.tm_min * 60L + tmv.tm_sec + utcOffsetMin * 60L -
+                (long)((millis() - lastHostMs) / 1000);
+    long mins = (((secs >= 0 ? secs : secs - 59) / 60) % 1440 + 1440) % 1440;  // floor
+    snprintf(text, sizeof(text), "USB host offline since %02ld:%02ld", mins / 60, mins % 60);
   }
   float tc, rh;
   if (readSht40(tc, rh)) {

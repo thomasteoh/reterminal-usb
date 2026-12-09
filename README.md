@@ -48,6 +48,12 @@ host/launchd/install.sh                          # run at login (uninstall.sh to
 
 `mode` is `auto` (partial, with a full refresh every 10), `full`, `partial` or `none`.
 
+The API has no authentication. It listens on 127.0.0.1 only and refuses
+requests whose `Host` or `Origin` names another site, so web pages open in
+your browser cannot drive the display (CSRF, DNS rebinding). `/html` accepts
+only `http(s)` URLs. `--bind 0.0.0.0` exposes the display and `/screen.png` to
+your whole network; add `--allow-host <name>` for each hostname clients use.
+
 ```bash
 curl -X POST localhost:8787/screen --data-binary @photo.jpg
 curl -X POST localhost:8787/html -d '{"url":"http://localhost:3000/dashboard"}'

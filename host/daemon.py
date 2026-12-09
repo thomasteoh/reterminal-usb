@@ -32,7 +32,7 @@ import time
 from concurrent.futures import Future
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlparse, urlsplit
 
 import serial
 from PIL import Image
@@ -70,6 +70,7 @@ class DeviceWorker(threading.Thread):
         self._lock = threading.Lock()
         self._subscribers: list[queue.Queue] = []
         self._last_io = 0.0
+        self._offset = 0
 
     # -- public API (any thread) --
     def submit(self, fn, timeout: float = 60):
@@ -165,6 +166,9 @@ class DeviceWorker(threading.Thread):
                 self._disconnected(f"serial: {e}")
             except rt.DeviceError as e:
                 self._disconnected(str(e))
+            except Exception as e:  # noqa: BLE001 - the thread must survive anything
+                log.exception("device thread error")
+                self._disconnected(f"{type(e).__name__}: {e}")
             time.sleep(2)
 
     def _connect(self):
@@ -175,32 +179,42 @@ class DeviceWorker(threading.Thread):
         try:
             self.info = d.info()
         except rt.DeviceError:
-            # Board may be mid-boot (e.g. just plugged in); wait for HELLO once.
-            f = d.read_frame(8)
-            if not f or f.type != rt.T_HELLO:
-                d.close()
-                raise
-            self.info = json.loads(f.text)
+            # Board was mid-boot (e.g. just plugged in). request() may already
+            # have consumed its HELLO; otherwise wait for it once.
+            if d.hello:
+                self.info = d.hello
+            else:
+                f = d.read_frame(8)
+                if not f or f.type != rt.T_HELLO:
+                    d.close()
+                    raise
+                self.info = json.loads(f.text)
         self.dev = d
         self._configure()
         self.connected.set()
         self.last_error = ""
         log.info("connected to %s on %s", self.info.get("mac"), port)
         self.publish({"type": "connected", "info": self.info})
-        self._restore()
-        # The restore above already covers an offline banner left from before.
+        banner = any(f.type == rt.T_ONLINE for f in d.events)
+        # One redraw covers both our saved screen and a leftover offline banner.
         d.events = type(d.events)(f for f in d.events if f.type != rt.T_ONLINE)
+        self._restore(clear_banner=banner)
+
+    @staticmethod
+    def _utc_offset_min() -> int:
+        return -time.altzone // 60 if time.localtime().tm_isdst > 0 else -time.timezone // 60
 
     def _configure(self):
-        offset_min = -time.altzone // 60 if time.localtime().tm_isdst > 0 else -time.timezone // 60
+        self._offset = self._utc_offset_min()
         self.dev.set_time()
-        self.dev.set_config(self.full_every, OFFLINE_AFTER_S, offset_min)
+        self.dev.set_config(self.full_every, OFFLINE_AFTER_S, self._offset)
         self._last_io = time.monotonic()
 
-    def _restore(self):
-        """Redraw our composite after a reboot or the offline banner."""
+    def _restore(self, clear_banner: bool = False):
+        """Redraw our composite after a reboot, a restart or the offline banner.
+        With no saved content, repaint only to remove the banner."""
         with self._lock:
-            if not self.has_content:
+            if not self.has_content and not clear_banner:
                 return
             bits = rt.to_bits(self.composite.convert("L"), dither=False)
         self.dev.draw_bits(bits, mode=rt.MODE_FULL)
@@ -253,13 +267,19 @@ class DeviceWorker(threading.Thread):
                 if f:
                     self._handle_unsolicited(f)
                 elif time.monotonic() - self._last_io > HEARTBEAT_S:
-                    d.ping()
+                    if self._utc_offset_min() != self._offset:  # DST change
+                        self._configure()
+                    else:
+                        d.ping()
                     self._last_io = time.monotonic()
             while d.events:
                 self._handle_unsolicited(d.events.popleft())
 
     def _handle_unsolicited(self, f: rt.Frame):
         if f.type == rt.T_EVENT_BUTTON:
+            if len(f.payload) < 4:
+                log.warning("ignoring short button frame: %r", f.payload)
+                return
             key, kind, ms = struct.unpack("<BBH", f.payload[:4])
             self.publish({"type": "button", "key": rt.KEY_NAMES.get(key, key), "long": bool(kind), "ms": ms})
         elif f.type == rt.T_HELLO:
@@ -267,7 +287,7 @@ class DeviceWorker(threading.Thread):
         elif f.type == rt.T_ONLINE:
             log.info("device was showing the offline banner; restoring")
             self._last_io = time.monotonic()
-            self._restore()
+            self._restore(clear_banner=True)
 
     def _handle_reboot(self, hello: dict | None):
         log.warning("device rebooted")
@@ -335,7 +355,24 @@ p.textContent=e.data+'\\n'+p.textContent;document.getElementById('s').src='/scre
 </script>"""
 
 
-def make_handler(worker: DeviceWorker, renderer: HtmlRenderer, max_body: int = 20 << 20):
+LOOPBACK_NAMES = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def _hostname(value: str | None) -> str | None:
+    """'127.0.0.1:8787' / '[::1]:8787' / 'http://localhost:8787' -> hostname."""
+    if not value:
+        return None
+    try:
+        return urlsplit(value if "//" in value else "//" + value).hostname
+    except ValueError:
+        return None
+
+
+def make_handler(worker: DeviceWorker, renderer: HtmlRenderer, max_body: int = 20 << 20,
+                 allowed_hosts: frozenset[str] | None = LOOPBACK_NAMES):
+    """allowed_hosts: names accepted in Host/Origin headers. Blocks other web
+    pages (CSRF) and DNS rebinding from driving the daemon. None disables the
+    Host check (LAN bind); Origin must then still match Host."""
     class Handler(BaseHTTPRequestHandler):
         server_version = "reterminal/0.2"
 
@@ -387,7 +424,23 @@ def make_handler(worker: DeviceWorker, renderer: HtmlRenderer, max_body: int = 2
                 self._json(500, {"error": f"{type(e).__name__}: {e}"})
 
         # -- routes --
+        def _forbidden(self) -> bool:
+            host = _hostname(self.headers.get("Host"))
+            if allowed_hosts is not None and host not in allowed_hosts:
+                self._json(403, {"error": f"host {host!r} not allowed"})
+                return True
+            origin = self.headers.get("Origin")
+            if origin is not None:
+                o = _hostname(origin)
+                ok = o in allowed_hosts if allowed_hosts is not None else o == host
+                if not ok:
+                    self._json(403, {"error": f"cross-origin request from {origin!r} refused"})
+                    return True
+            return False
+
         def do_GET(self):
+            if self._forbidden():
+                return
             path = urlparse(self.path).path
             if path == "/":
                 self._send(200, PREVIEW_PAGE.encode(), "text/html; charset=utf-8")
@@ -408,6 +461,8 @@ def make_handler(worker: DeviceWorker, renderer: HtmlRenderer, max_body: int = 2
                 self._json(404, {"error": "not found"})
 
         def do_POST(self):
+            if self._forbidden():
+                return
             url = urlparse(self.path)
             q = {k: v[-1] for k, v in parse_qs(url.query).items()}
             path = url.path
@@ -432,6 +487,8 @@ def make_handler(worker: DeviceWorker, renderer: HtmlRenderer, max_body: int = 2
                     b = self._jbody()
                     if not (b.get("html") or b.get("url")):
                         raise ValueError("need 'html' or 'url'")
+                    if b.get("url") and urlsplit(str(b["url"])).scheme not in ("http", "https"):
+                        raise ValueError("url must be http or https")
                     img = renderer.render(b.get("html"), b.get("url"), int(b.get("wait_ms", 0)))
                     return worker.draw(img, self._mode(b.get("mode")), dither=bool(b.get("dither", True)))
                 self._run(html)
@@ -455,8 +512,10 @@ def make_handler(worker: DeviceWorker, renderer: HtmlRenderer, max_body: int = 2
                 self._run(refresh)
             elif path == "/clear":
                 def clear():
-                    worker.submit(lambda d: d.clear())
-                    worker.clear_composite()
+                    def job(d):
+                        d.clear()
+                        worker.clear_composite()  # same job: no draw can slip in between
+                    worker.submit(job)
                     return {"ok": True}
                 self._run(clear)
             else:
@@ -492,7 +551,9 @@ def main(argv=None):
     ap.add_argument("--baud", type=int, default=1000000)
     ap.add_argument("--bind", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8787)
-    ap.add_argument("--full-every", type=int, default=10)
+    ap.add_argument("--full-every", type=int, default=10, choices=range(1, 1001), metavar="1-1000")
+    ap.add_argument("--allow-host", action="append", default=[], metavar="NAME",
+                    help="extra hostname accepted in Host/Origin (e.g. this Mac's LAN name)")
     ap.add_argument("--trmnl", metavar="URL", help="act as a TRMNL device for this BYOS server")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args(argv)
@@ -509,7 +570,12 @@ def main(argv=None):
         from trmnl_bridge import TrmnlBridge
         TrmnlBridge(args.trmnl, worker).start()
 
-    httpd = ThreadingHTTPServer((args.bind, args.port), make_handler(worker, renderer))
+    loopback = args.bind in LOOPBACK_NAMES
+    allowed = LOOPBACK_NAMES | set(args.allow_host) if (loopback or args.allow_host) else None
+    if not loopback:
+        log.warning("listening on %s: anyone on the network can drive the display "
+                    "and read /screen.png", args.bind)
+    httpd = ThreadingHTTPServer((args.bind, args.port), make_handler(worker, renderer, allowed_hosts=allowed))
     httpd.daemon_threads = True
     log.info("listening on http://%s:%d", args.bind, args.port)
     try:
