@@ -65,6 +65,7 @@ curl -N localhost:8787/events
 ```bash
 server/larapaper.sh up        # first run creates config, volumes and the container
 server/larapaper.sh status | logs | down | update
+server/larapaper.sh login-on    # start at login (login-off to remove)
 ```
 
 Runs `ghcr.io/usetrmnl/larapaper` in Apple's `container` runtime

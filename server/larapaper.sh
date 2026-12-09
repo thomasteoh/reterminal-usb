@@ -6,6 +6,7 @@
 #   server/larapaper.sh status   container state and HTTP check
 #   server/larapaper.sh logs     follow container logs
 #   server/larapaper.sh update   pull the latest image and recreate (data kept)
+#   server/larapaper.sh login-on|login-off  start (or stop starting) it at login
 #
 # Config: ~/.config/reterminal-usb/larapaper.env (created on first run, mode 600).
 # Override with LARAPAPER_PORT and LARAPAPER_URL on first run.
@@ -78,5 +79,36 @@ case "${1:-}" in
     container image pull "$IMAGE"
     exists && { container stop "$NAME" >/dev/null 2>&1 || true; container delete "$NAME"; }
     create && wait_http ;;
-  *) sed -n '2,12p' "$0"; exit 2 ;;
+  login-on)
+    # Apple's runtime has no restart policy: a LaunchAgent runs `up` at login.
+    LABEL=com.reterminal-usb.larapaper
+    PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+    LOG_DIR="$HOME/Library/Logs/reterminal-usb"
+    SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+    mkdir -p "$LOG_DIR" "$HOME/Library/LaunchAgents"
+    cat > "$PLIST" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$LABEL</string>
+  <key>ProgramArguments</key>
+  <array><string>/bin/sh</string><string>$SELF</string><string>up</string></array>
+  <key>EnvironmentVariables</key>
+  <dict><key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string></dict>
+  <key>RunAtLoad</key><true/>
+  <key>StandardOutPath</key><string>$LOG_DIR/larapaper.log</string>
+  <key>StandardErrorPath</key><string>$LOG_DIR/larapaper.log</string>
+</dict>
+</plist>
+PLIST
+    launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+    i=0; while launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1 && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+    launchctl bootstrap "gui/$(id -u)" "$PLIST"
+    echo "installed $PLIST; log in $LOG_DIR/larapaper.log" ;;
+  login-off)
+    LABEL=com.reterminal-usb.larapaper
+    launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+    rm -f "$HOME/Library/LaunchAgents/$LABEL.plist"; echo "removed $LABEL" ;;
+  *) sed -n '2,13p' "$0"; exit 2 ;;
 esac

@@ -48,4 +48,4 @@ until launchctl bootstrap "$DOMAIN" "$PLIST"; do
   [ $i -ge 5 ] && { echo "launchctl bootstrap failed" >&2; exit 1; }
   sleep 1
 done
-echo "installed $PLIST; logs in $LOG_DIR/daemon.log; API on http://127.0.0.1:8787"
+echo "installed $PLIST; logs in $LOG_DIR/daemon.log; API on port 8787"
