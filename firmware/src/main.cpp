@@ -11,7 +11,7 @@
 #include <Fonts/FreeSansBold18pt7b.h>
 #include <Fonts/FreeSans12pt7b.h>
 
-#define FW_VERSION "0.1.0"
+#define FW_VERSION "0.2.0"
 #define PROTO_VERSION 1
 
 #ifndef LINK_BAUD
@@ -42,7 +42,7 @@ enum : uint8_t {
   T_DRAW = 0x10, T_REFRESH = 0x11, T_CLEAR = 0x12,
   T_LED = 0x20, T_BUZZ = 0x21, T_SET_TIME = 0x22, T_CONFIG = 0x23,
   // device -> host
-  T_ACK = 0x80, T_INFO_R = 0x82, T_STATUS_R = 0x83, T_HELLO = 0x84,
+  T_ACK = 0x80, T_INFO_R = 0x82, T_STATUS_R = 0x83, T_HELLO = 0x84, T_ONLINE = 0x85,
   T_EVENT_BUTTON = 0x90, T_LOG = 0x91,
 };
 enum : uint8_t {
@@ -63,6 +63,12 @@ static uint32_t partialsSinceFull = 0;
 static uint32_t fullEvery = 10;     // force a full refresh after N partials
 static bool firstDraw = true;
 static uint32_t framesDrawn = 0, crcErrors = 0;
+// Offline banner: off until the host enables it with CONFIG, so plain CLI use
+// never sees it.
+static uint32_t offlineAfterS = 0;
+static int16_t utcOffsetMin = 0;
+static uint32_t lastHostMs = 0;
+static bool offlineShown = false;
 
 // ---- CRC32 (IEEE, same as zlib.crc32) -------------------------------------
 static uint32_t crcTable[256];
@@ -277,6 +283,30 @@ static void drawBootScreen() {
   refresh(MODE_FULL, 0, 0, W, H);
 }
 
+static bool readSht40(float &t, float &rh);
+static bool readRtc(struct tm &tmv, bool &valid);
+static void drawOfflineBanner() {
+  const int BY = H - 40;
+  char text[96] = "USB host offline";
+  struct tm tmv; bool valid = false;
+  if (readRtc(tmv, valid) && valid) {
+    int mins = ((tmv.tm_hour * 60 + tmv.tm_min + utcOffsetMin) % 1440 + 1440) % 1440;
+    snprintf(text, sizeof(text), "USB host offline since %02d:%02d", mins / 60, mins % 60);
+  }
+  float tc, rh;
+  if (readSht40(tc, rh)) {
+    size_t n = strlen(text);
+    snprintf(text + n, sizeof(text) - n, "   %.1f C  %.0f%%", tc, rh);
+  }
+  display.fillRect(0, BY, W, 40, GxEPD_BLACK);
+  display.setTextColor(GxEPD_WHITE);
+  display.setFont(&FreeSans12pt7b);
+  display.setCursor(16, BY + 28);
+  display.print(text);
+  display.setTextColor(GxEPD_BLACK);
+  refresh(MODE_PARTIAL, 0, BY, W, 40);
+}
+
 // ---- Command handlers -----------------------------------------------------
 static inline uint16_t rd16(const uint8_t *p) { return p[0] | (p[1] << 8); }
 static inline uint32_t rd32(const uint8_t *p) { return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24); }
@@ -306,6 +336,9 @@ static String statusJson() {
   s += ",\"crc_errors\":" + String(crcErrors);
   s += ",\"partials_since_full\":" + String(partialsSinceFull);
   s += ",\"full_every\":" + String(fullEvery);
+  s += ",\"offline_after_s\":" + String(offlineAfterS);
+  s += ",\"offline_shown\":" + String(offlineShown ? "true" : "false");
+  s += ",\"utc_offset_min\":" + String(utcOffsetMin);
   s += ",\"free_heap\":" + String(ESP.getFreeHeap());
   s += ",\"free_psram\":" + String(ESP.getFreePsram()) + "}";
   return s;
@@ -368,6 +401,8 @@ static void handleFrame(uint8_t type, uint8_t seq, const uint8_t *p, uint32_t le
     case T_CONFIG:
       if (len < 2) return sendAck(seq, ST_BAD_LEN);
       fullEvery = max<uint16_t>(rd16(p), 1);
+      if (len >= 4) offlineAfterS = rd16(p + 2);
+      if (len >= 6) utcOffsetMin = (int16_t)rd16(p + 4);
       sendAck(seq, ST_OK); break;
     default: sendAck(seq, ST_UNKNOWN);
   }
@@ -404,7 +439,11 @@ static void parseByte(uint8_t b) {
         uint32_t got = crcUpdate(crcUpdate(0, hdr, 6), rxBuf, plen);
         state = S_SYNC1;
         if (want != got) { crcErrors++; sendAck(hdr[1], ST_BAD_CRC); }
-        else handleFrame(hdr[0], hdr[1], rxBuf, plen);
+        else {
+          lastHostMs = millis();
+          if (offlineShown) { offlineShown = false; sendFrame(T_ONLINE, 0, nullptr, 0); }
+          handleFrame(hdr[0], hdr[1], rxBuf, plen);
+        }
       }
       break;
   }
@@ -461,6 +500,11 @@ void loop() {
   }
   // Drop a half-received frame if the host goes quiet mid-frame.
   if (state != S_SYNC1 && millis() - lastByteMs > 1000) state = S_SYNC1;
+
+  if (offlineAfterS && !offlineShown && millis() - lastHostMs > offlineAfterS * 1000UL) {
+    drawOfflineBanner();
+    offlineShown = true;
+  }
 
   buzzService();
   ButtonEvent e;

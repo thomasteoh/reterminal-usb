@@ -33,7 +33,7 @@ W, H = 800, 480
 T_PING, T_INFO, T_STATUS = 0x01, 0x02, 0x03
 T_DRAW, T_REFRESH, T_CLEAR = 0x10, 0x11, 0x12
 T_LED, T_BUZZ, T_SET_TIME, T_CONFIG = 0x20, 0x21, 0x22, 0x23
-T_ACK, T_INFO_R, T_STATUS_R, T_HELLO = 0x80, 0x82, 0x83, 0x84
+T_ACK, T_INFO_R, T_STATUS_R, T_HELLO, T_ONLINE = 0x80, 0x82, 0x83, 0x84, 0x85
 T_EVENT_BUTTON, T_LOG = 0x90, 0x91
 
 MODE_AUTO, MODE_FULL, MODE_PARTIAL, MODE_NONE = 0, 1, 2, 3
@@ -251,8 +251,11 @@ class Device:
     def set_time(self, epoch: int | None = None):
         self.request(T_SET_TIME, struct.pack("<I", int(epoch or time.time())))
 
-    def set_full_every(self, n: int):
-        self.request(T_CONFIG, struct.pack("<H", n))
+    def set_config(self, full_every: int = 10, offline_after_s: int = 0, utc_offset_min: int = 0):
+        """full_every: force a full refresh after N partials.
+        offline_after_s: show the offline banner after this long without a
+        valid frame from the host (0 = never). utc_offset_min: for the banner clock."""
+        self.request(T_CONFIG, struct.pack("<HHh", full_every, offline_after_s, utc_offset_min))
 
     def next_event(self, timeout: float | None = None) -> Frame | None:
         if self.events:

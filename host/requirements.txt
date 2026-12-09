@@ -1,0 +1,4 @@
+pyserial>=3.5
+pillow>=10
+# optional, for POST /html widgets:
+playwright>=1.40

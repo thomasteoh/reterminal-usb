@@ -1,4 +1,4 @@
-# reTerminal USB display protocol (v1)
+# reTerminal USB display protocol (v1, firmware 0.2.0)
 
 Transport: USB-C → CH340C → ESP32-S3 UART0, 1,000,000 baud, 8N1, no flow control. Measured on macOS: 921600 garbles (CH340C divisor error); 2,000,000 drops device-to-host bytes in the macOS driver; 1,000,000 passed 160/160 replies and 40/40 raw 48 KB uploads.
 Open the port with DTR and RTS both asserted (or left at the driver default).
@@ -33,7 +33,7 @@ valid frame (for example the ESP32 boot ROM log) are ignored by both sides.
 | `20` | LED | `on u8` | ACK |
 | `21` | BUZZ | `hz u16, ms u16` (ms ≤ 5000) | ACK |
 | `22` | SET_TIME | `unix_epoch u32` (UTC) | ACK |
-| `23` | CONFIG | `full_every u16` | ACK |
+| `23` | CONFIG | `full_every u16`, optional `offline_after_s u16`, optional `utc_offset_min i16` | ACK |
 
 ### DRAW payload
 
@@ -59,7 +59,16 @@ ghosting.
 | `82` | INFO | JSON: fw, proto, model, mac, width, height, bpp, max_payload |
 | `83` | STATUS | JSON: uptime_ms, temp_c, humidity, battery_mv, rtc, rtc_valid, frames_drawn, crc_errors, partials_since_full, full_every, free_heap, free_psram |
 | `84` | HELLO | INFO JSON, sent once at boot |
+| `85` | ONLINE | none. Sent before handling the first valid frame after the offline banner was drawn, so the host can redraw |
 | `90` | BUTTON | `key u8` (0 green, 1 middle, 2 left), `kind u8` (0 short, 1 long ≥ 1 s), `held_ms u16` |
 
 ACK status codes: 0 ok, 1 bad CRC, 2 bad length, 3 unknown command, 4 bad
 arguments, 5 decode error, 6 no memory.
+
+## Offline banner
+
+Off by default. When the host sets `offline_after_s` > 0 with CONFIG and then
+sends no valid frame for that long, the device draws a black strip along the
+bottom edge ("USB host offline since HH:MM", plus temperature and humidity)
+with a partial refresh. The time is the RTC (UTC) plus `utc_offset_min`. The
+daemon sets 60 s and pings every 15 s.
