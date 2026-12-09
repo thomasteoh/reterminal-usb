@@ -1,0 +1,13 @@
+# Python
+host/.venv/
+__pycache__/
+*.pyc
+
+# PlatformIO
+firmware/.pio/
+firmware/.vscode/
+
+# Flash dumps can contain Wi-Fi credentials and device secrets (NVS)
+backup/*.bin
+
+.DS_Store
