@@ -45,7 +45,9 @@ def frame(type_, seq, payload=b""):
 class FakeSerial:
     """Simulates the firmware's request/reply behaviour."""
 
-    def __init__(self, extra_before_reply=b"", error_status=None):
+    def __init__(self, extra_before_reply=b"", error_status=None, fb=None, fb_crc_supported=True):
+        self.fb = fb if fb is not None else bytes(48000)
+        self.fb_crc_supported = fb_crc_supported
         self.out = bytearray()
         self.inbox = bytearray()
         self.extra = extra_before_reply
@@ -64,6 +66,11 @@ class FakeSerial:
         self.inbox += self.extra
         if self.error_status is not None:
             self.inbox += frame(rt.T_ACK, seq, bytes([self.error_status]) + b"nope")
+        elif type_ == rt.T_FB_CRC:
+            if self.fb_crc_supported:
+                self.inbox += frame(rt.T_ACK, seq, b"\x00" + struct.pack("<I", zlib.crc32(self.fb)))
+            else:
+                self.inbox += frame(rt.T_ACK, seq, bytes([rt.ST_UNKNOWN]))
         elif type_ == rt.T_INFO:
             self.inbox += frame(rt.T_INFO_R, seq, b'{"mac":"AA:BB"}')
         elif type_ == rt.T_DRAW:
@@ -167,6 +174,51 @@ class ReadFrame(unittest.TestCase):
         self.assertIsNone(fake_device().read_frame(0))
 
 
+class InSync(unittest.TestCase):
+    def worker(self, dev, content=True):
+        w = daemon.DeviceWorker(None, 1000000, state_file=None)
+        w.has_content = content
+        w.dev = dev
+        return w
+
+    def test_fb_crc_polarity_matches_to_bits(self):
+        img = Image.new("L", (rt.W, rt.H), 255)
+        img.paste(0, (0, 0, 64, 32))
+        dev = fake_device(fb=rt.to_bits(img, dither=False))
+        self.assertEqual(dev.fb_crc(), zlib.crc32(rt.to_bits(img, dither=False)))
+
+    def test_in_sync_true_and_false(self):
+        w = self.worker(fake_device())          # device all white, composite all white
+        self.assertTrue(w.in_sync(w.dev))
+        w.dev.ser.fb = b"\xff" + bytes(47999)   # one byte differs
+        self.assertFalse(w.in_sync(w.dev))
+
+    def test_in_sync_none_without_content(self):
+        w = self.worker(fake_device(fb=b"\xff" * 48000), content=False)
+        self.assertIsNone(w.in_sync(w.dev))
+
+    def test_in_sync_none_on_old_firmware(self):
+        w = self.worker(fake_device(fb_crc_supported=False))
+        self.assertIsNone(w.in_sync(w.dev))
+
+    def test_in_sync_propagates_reboot(self):
+        dev = fake_device(extra_before_reply=frame(rt.T_HELLO, 0, b'{"fw":"x"}'))
+        w = self.worker(dev)
+        with self.assertRaisesRegex(rt.DeviceError, "rebooted"):
+            w.in_sync(dev)
+
+    def test_malformed_fb_crc_reply_is_device_error(self):
+        dev = fake_device()
+        dev.ser.write = lambda data, s=dev.ser: s.inbox.extend(frame(rt.T_ACK, struct.unpack_from("<BBI", data, 2)[1], b"\x00"))
+        with self.assertRaisesRegex(rt.DeviceError, "malformed"):
+            dev.fb_crc()
+
+    def test_device_error_carries_code(self):
+        with self.assertRaises(rt.DeviceError) as cm:
+            fake_device(error_status=4).ping()
+        self.assertEqual(cm.exception.code, 4)
+
+
 class WorkerRestore(unittest.TestCase):
     class Dev:
         def __init__(self):
@@ -232,6 +284,9 @@ class FakeWorker:
 
     def status(self):
         return {"battery_mv": 3700}
+
+    def in_sync(self, d):
+        return True
 
     def screen_png(self):
         buf = io.BytesIO(); self.composite.save(buf, "PNG"); return buf.getvalue()

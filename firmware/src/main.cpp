@@ -7,12 +7,12 @@
 #include <SPI.h>
 #include <Wire.h>
 #include <WiFi.h>
-#include <GxEPD2_BW.h>
+#include <GxEPD2_BW.h>  // for the panel driver; we keep our own canvas
 #include <Fonts/FreeSansBold18pt7b.h>
 #include <Fonts/FreeSans12pt7b.h>
 
-#define FW_VERSION "0.2.1"
-#define PROTO_VERSION 1
+#define FW_VERSION "0.3.0"
+#define PROTO_VERSION 2  // 2: FB_CRC, timing fields in DRAW ACK
 
 #ifndef LINK_BAUD
 #define LINK_BAUD 1000000
@@ -38,7 +38,7 @@ static const int W = 800, H = 480;
 
 // ---- Protocol -------------------------------------------------------------
 enum : uint8_t {
-  T_PING = 0x01, T_INFO = 0x02, T_STATUS = 0x03,
+  T_PING = 0x01, T_INFO = 0x02, T_STATUS = 0x03, T_FB_CRC = 0x04,
   T_DRAW = 0x10, T_REFRESH = 0x11, T_CLEAR = 0x12,
   T_LED = 0x20, T_BUZZ = 0x21, T_SET_TIME = 0x22, T_CONFIG = 0x23,
   // device -> host
@@ -53,8 +53,12 @@ enum : uint8_t { MODE_AUTO = 0, MODE_FULL = 1, MODE_PARTIAL = 2, MODE_NONE = 3 }
 static const uint8_t FLAG_PACKBITS = 0x01;
 static const uint32_t MAX_PAYLOAD = 128 * 1024;
 
-GxEPD2_BW<GxEPD2_750_GDEY075T7, GxEPD2_750_GDEY075T7::HEIGHT>
-    display(GxEPD2_750_GDEY075T7(PIN_EPD_CS, PIN_EPD_DC, PIN_EPD_RST, PIN_EPD_BUSY));
+// Our framebuffer is a GFXcanvas1: 1 bit per pixel, MSB first, 100 bytes per
+// row, bit set = black. That is exactly the wire format, so a DRAW is a row
+// copy. The panel wants 1 = white, so every write passes invert=true.
+GxEPD2_750_GDEY075T7 epd(PIN_EPD_CS, PIN_EPD_DC, PIN_EPD_RST, PIN_EPD_BUSY);
+GFXcanvas1 *canvas = nullptr;
+static const uint16_t C_BLACK = 1, C_WHITE = 0;
 SPIClass epdSpi(HSPI);
 
 static uint8_t *rxBuf = nullptr;    // payload being received
@@ -231,22 +235,17 @@ static bool packbitsDecode(const uint8_t *src, uint32_t srcLen, uint8_t *dst, ui
 }
 
 // Copy a 1bpp region (1 = black, MSB first, rows padded to bytes) into the
-// GxEPD2 buffer.
+// canvas. x is a multiple of 8, so rows are byte-aligned; a partial last byte
+// is merged so pixels right of the region are kept.
 static void blitRegion(int x, int y, int w, int h, const uint8_t *bits) {
-  int stride = (w + 7) / 8;
-  display.fillRect(x, y, w, h, GxEPD_WHITE);
+  uint8_t *fb = canvas->getBuffer();
+  const int stride = (w + 7) / 8, full = w / 8, rem = w % 8;
+  const uint8_t mask = rem ? (uint8_t)(0xFF << (8 - rem)) : 0;
   for (int row = 0; row < h; row++) {
-    const uint8_t *line = bits + row * stride;
-    for (int bx = 0; bx < stride; bx++) {
-      uint8_t b = line[bx];
-      if (!b) continue;
-      for (int bit = 0; bit < 8; bit++) {
-        if (b & (0x80 >> bit)) {
-          int px = bx * 8 + bit;
-          if (px < w) display.drawPixel(x + px, y + row, GxEPD_BLACK);
-        }
-      }
-    }
+    uint8_t *dst = fb + (y + row) * (W / 8) + x / 8;
+    const uint8_t *src = bits + row * stride;
+    memcpy(dst, src, full);
+    if (rem) dst[full] = (dst[full] & ~mask) | (src[full] & mask);
   }
 }
 
@@ -255,27 +254,34 @@ static uint8_t refresh(uint8_t mode, int x, int y, int w, int h) {
   if (mode == MODE_NONE) return MODE_NONE;
   bool full = mode == MODE_FULL || firstDraw ||
               (mode == MODE_AUTO && partialsSinceFull >= fullEvery);
-  if (full) {
-    display.display(false);
+  const uint8_t *fb = canvas->getBuffer();
+  if (full) {  // same sequence as GxEPD2_BW::display(false)
+    epd.writeImageForFullRefresh(fb, 0, 0, W, H, true);
+    epd.refresh(false);
+    epd.writeImageAgain(fb, 0, 0, W, H, true);
+    epd.powerOff();
     partialsSinceFull = 0;
     firstDraw = false;
     return MODE_FULL;
   }
-  display.displayWindow(x, y, w, h);
+  // same sequence as GxEPD2_BW::displayWindow()
+  epd.writeImagePart(fb, x, y, W, H, x, y, w, h, true);
+  epd.refresh(x, y, w, h);
+  epd.writeImagePartAgain(fb, x, y, W, H, x, y, w, h, true);
   partialsSinceFull++;
   return MODE_PARTIAL;
 }
 
 static void drawCentered(const char *s, int y, const GFXfont *font) {
-  display.setFont(font);
+  canvas->setFont(font);
   int16_t bx, by; uint16_t bw, bh;
-  display.getTextBounds(s, 0, 0, &bx, &by, &bw, &bh);
-  display.setCursor((W - bw) / 2 - bx, y);
-  display.print(s);
+  canvas->getTextBounds(s, 0, 0, &bx, &by, &bw, &bh);
+  canvas->setCursor((W - bw) / 2 - bx, y);
+  canvas->print(s);
 }
 static void drawBootScreen() {
-  display.fillScreen(GxEPD_WHITE);
-  display.setTextColor(GxEPD_BLACK);
+  canvas->fillScreen(C_WHITE);
+  canvas->setTextColor(C_BLACK);
   drawCentered("reTerminal USB display", 200, &FreeSansBold18pt7b);
   String line = String("fw ") + FW_VERSION + "  -  waiting for host on USB";
   drawCentered(line.c_str(), 250, &FreeSans12pt7b);
@@ -301,12 +307,12 @@ static void drawOfflineBanner() {
     size_t n = strlen(text);
     snprintf(text + n, sizeof(text) - n, "   %.1f C  %.0f%%", tc, rh);
   }
-  display.fillRect(0, BY, W, 40, GxEPD_BLACK);
-  display.setTextColor(GxEPD_WHITE);
-  display.setFont(&FreeSans12pt7b);
-  display.setCursor(16, BY + 28);
-  display.print(text);
-  display.setTextColor(GxEPD_BLACK);
+  canvas->fillRect(0, BY, W, 40, C_BLACK);
+  canvas->setTextColor(C_WHITE);
+  canvas->setFont(&FreeSans12pt7b);
+  canvas->setCursor(16, BY + 28);
+  canvas->print(text);
+  canvas->setTextColor(C_BLACK);
   refresh(MODE_PARTIAL, 0, BY, W, 40);
 }
 
@@ -366,10 +372,13 @@ static void handleDraw(uint8_t seq, const uint8_t *p, uint32_t len) {
   }
   uint32_t t0 = millis();
   blitRegion(x, y, w, h, bits);
+  uint32_t t1 = millis();
   uint8_t used = refresh(mode, x, y, w, h);
+  uint32_t t2 = millis();
   framesDrawn++;
-  char msg[48];
-  snprintf(msg, sizeof(msg), "{\"refresh\":%u,\"ms\":%lu}", used, (unsigned long)(millis() - t0));
+  char msg[80];
+  snprintf(msg, sizeof(msg), "{\"refresh\":%u,\"ms\":%lu,\"blit_ms\":%lu,\"refresh_ms\":%lu}", used,
+           (unsigned long)(t2 - t0), (unsigned long)(t1 - t0), (unsigned long)(t2 - t1));
   sendAck(seq, ST_OK, msg);
 }
 
@@ -378,6 +387,12 @@ static void handleFrame(uint8_t type, uint8_t seq, const uint8_t *p, uint32_t le
     case T_PING: sendFrame(T_ACK, seq, (const uint8_t *)"\0", 1); break;
     case T_INFO: sendText(T_INFO_R, seq, infoJson()); break;
     case T_STATUS: sendText(T_STATUS_R, seq, statusJson()); break;
+    case T_FB_CRC: {  // CRC32 of the whole framebuffer, wire polarity (1 = black)
+      uint32_t c = crcUpdate(0, canvas->getBuffer(), W * H / 8);
+      uint8_t r[5] = {ST_OK, (uint8_t)c, (uint8_t)(c >> 8), (uint8_t)(c >> 16), (uint8_t)(c >> 24)};
+      sendFrame(T_ACK, seq, r, 5);
+      break;
+    }
     case T_DRAW: handleDraw(seq, p, len); break;
     case T_REFRESH: {
       uint8_t mode = len >= 1 ? p[0] : MODE_FULL;
@@ -387,7 +402,7 @@ static void handleFrame(uint8_t type, uint8_t seq, const uint8_t *p, uint32_t le
       break;
     }
     case T_CLEAR:
-      display.fillScreen(GxEPD_WHITE);
+      canvas->fillScreen(C_WHITE);
       refresh(MODE_FULL, 0, 0, W, H);
       sendAck(seq, ST_OK);
       break;
@@ -471,9 +486,19 @@ void setup() {
   pixBuf = (uint8_t *)ps_malloc(W * H / 8);
 
   epdSpi.begin(PIN_EPD_SCK, -1, PIN_EPD_MOSI, -1);
-  display.epd2.selectSPI(epdSpi, SPISettings(4000000, MSBFIRST, SPI_MODE0));
-  display.init(0);  // 0 = no diagnostics on Serial (it carries the protocol)
-  display.setRotation(0);
+  epd.selectSPI(epdSpi, SPISettings(4000000, MSBFIRST, SPI_MODE0));
+  epd.init(0);  // 0 = no diagnostics on Serial (it carries the protocol)
+  // GFXcanvas1 mallocs its 48 KB buffer; with PSRAM enabled, allocations
+  // this large land in PSRAM.
+  canvas = new GFXcanvas1(W, H);
+  if (!canvas || !canvas->getBuffer()) {
+    // Cannot work without a framebuffer: say so on the wire and blink.
+    for (bool on = true;; on = !on) {
+      setLed(on);
+      sendText(T_LOG, 0, "fatal: framebuffer allocation failed");
+      delay(1000);
+    }
+  }
 
   buttonQueue = xQueueCreate(16, sizeof(ButtonEvent));
   xTaskCreatePinnedToCore(buttonTask, "buttons", 2048, nullptr, 2, nullptr, 0);

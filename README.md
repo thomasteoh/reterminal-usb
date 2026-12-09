@@ -38,7 +38,7 @@ host/launchd/install.sh                          # run at login (uninstall.sh to
 | Method and path | Body | Does |
 |---|---|---|
 | `GET /` | | Preview page: current screen, status, live events |
-| `GET /status`, `GET /info` | | Device status (sensors, battery, counters) and info |
+| `GET /status`, `GET /info` | | Device status (sensors, battery, counters) and info. `in_sync`: device framebuffer CRC equals the daemon's copy (`null` until something is drawn) |
 | `GET /screen.png` | | What the daemon believes is on the panel |
 | `GET /events` | | Server-Sent Events: `button`, `connected`, `disconnected`, `rebooted` |
 | `POST /screen?mode=&dither=&x=&y=&w=&h=` | image bytes | Scale, dither and draw (full screen or a region; `x` multiple of 8) |
@@ -93,17 +93,23 @@ cd host
 ```bash
 cd host && .venv/bin/python -m unittest discover -s tests   # no hardware needed
 .venv/bin/python stress.py                                  # link soak test, needs the device
+.venv/bin/python hwtest.py                                  # parser error paths + pixel readback, needs the device
 ```
 
 ## Measured performance (1 Mbaud)
 
 | Operation | Time |
 |---|---|
-| Full-screen refresh (test pattern, 16 KB compressed) | 2.5 s end to end |
-| Partial update, 240x64 region (~900 bytes) | 0.95 s end to end |
-| Raw 48 KB frame transfer + decode, no refresh | 0.92 s |
+| Full-screen refresh (test pattern, 16 KB compressed) | 1.95 s panel + ~0.2 s transfer |
+| Partial update, 240x64 region | 0.93 s, all of it the panel's partial waveform |
+| Copy a frame into the device framebuffer | 2 ms |
+| Raw (incompressible) 48 KB frame transfer | 0.55 s |
 | Ping round trip | 3 ms |
 | HTML widget via daemon (render + partial refresh) | 1.5 s device time |
+
+Partial refresh time is the UC8179 controller busy with its OTP fast-partial
+waveform (GxEPD2 quotes 450 ms; this panel takes ~930 ms). Shortening it means
+custom LUTs, which trade speed for ghosting; not attempted.
 
 ## Link notes (macOS + CH340C)
 

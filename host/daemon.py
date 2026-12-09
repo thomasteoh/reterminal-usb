@@ -29,6 +29,7 @@ import struct
 import os
 import threading
 import time
+import zlib
 from concurrent.futures import Future
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -148,6 +149,28 @@ class DeviceWorker(threading.Thread):
             self.has_content = False
         if self.state_file:
             self.state_file.unlink(missing_ok=True)
+
+    def in_sync(self, d: rt.Device) -> bool | None:
+        """Does the device framebuffer equal our composite? Call on the device
+        thread. None when there is nothing to compare (nothing drawn yet, so
+        the panel may show the boot screen) or the firmware predates FB_CRC.
+        Other device errors (timeouts, reboots) propagate to _serve."""
+        # Handle pending events first: a request after the offline banner
+        # triggers T_ONLINE, and the restore it causes must happen before we
+        # compare, or we report a transient mismatch.
+        while d.events:
+            self._handle_unsolicited(d.events.popleft())
+        with self._lock:
+            if not self.has_content:
+                return None
+            bits = rt.to_bits(self.composite.convert("L"), dither=False)
+        try:
+            device_crc = d.fb_crc()
+        except rt.DeviceError as e:
+            if e.code == rt.ST_UNKNOWN:
+                return None
+            raise
+        return device_crc == zlib.crc32(bits)
 
     def screen_png(self) -> bytes:
         with self._lock:
@@ -284,6 +307,8 @@ class DeviceWorker(threading.Thread):
             self.publish({"type": "button", "key": rt.KEY_NAMES.get(key, key), "long": bool(kind), "ms": ms})
         elif f.type == rt.T_HELLO:
             self._handle_reboot(json.loads(f.text))
+        elif f.type == rt.T_LOG:
+            log.warning("device: %s", f.text)
         elif f.type == rt.T_ONLINE:
             log.info("device was showing the offline banner; restoring")
             self._last_io = time.monotonic()
@@ -450,7 +475,7 @@ def make_handler(worker: DeviceWorker, renderer: HtmlRenderer, max_body: int = 2
                 def status():
                     out = {"connected": worker.connected.is_set(), "last_error": worker.last_error}
                     if worker.connected.is_set():
-                        out["device"] = worker.submit(lambda d: d.status())
+                        out["device"], out["in_sync"] = worker.submit(lambda d: (d.status(), worker.in_sync(d)))
                     return out
                 self._run(status)
             elif path == "/info":

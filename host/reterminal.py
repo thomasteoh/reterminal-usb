@@ -30,7 +30,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 W, H = 800, 480
 
-T_PING, T_INFO, T_STATUS = 0x01, 0x02, 0x03
+T_PING, T_INFO, T_STATUS, T_FB_CRC = 0x01, 0x02, 0x03, 0x04
 T_DRAW, T_REFRESH, T_CLEAR = 0x10, 0x11, 0x12
 T_LED, T_BUZZ, T_SET_TIME, T_CONFIG = 0x20, 0x21, 0x22, 0x23
 T_ACK, T_INFO_R, T_STATUS_R, T_HELLO, T_ONLINE = 0x80, 0x82, 0x83, 0x84, 0x85
@@ -43,8 +43,16 @@ STATUS_NAMES = {0: "ok", 1: "bad crc", 2: "bad length", 3: "unknown command",
 KEY_NAMES = {0: "green", 1: "middle", 2: "left"}
 
 
+ST_UNKNOWN = 3
+
+
 class DeviceError(Exception):
-    pass
+    """code: the device's ACK status code when it NAKed the request, else None
+    (timeouts, reboots, malformed replies)."""
+
+    def __init__(self, message: str, code: int | None = None):
+        super().__init__(message)
+        self.code = code
 
 
 @dataclass
@@ -207,7 +215,7 @@ class Device:
             if frame.seq == seq and frame.type != T_EVENT_BUTTON:
                 if frame.type == T_ACK and frame.payload and frame.payload[0] != 0:
                     code = frame.payload[0]
-                    raise DeviceError(f"device error: {STATUS_NAMES.get(code, code)} {frame.payload[1:].decode(errors='replace')}")
+                    raise DeviceError(f"device error: {STATUS_NAMES.get(code, code)} {frame.payload[1:].decode(errors='replace')}", code)
                 return frame
             self.events.append(frame)
 
@@ -222,6 +230,14 @@ class Device:
 
     def status(self) -> dict:
         return json.loads(self.request(T_STATUS).text)
+
+    def fb_crc(self) -> int:
+        """CRC32 of the device framebuffer (1 = black), comparable with
+        zlib.crc32(to_bits(image)) for a full 800x480 image."""
+        reply = self.request(T_FB_CRC)
+        if reply.type != T_ACK or len(reply.payload) < 5:
+            raise DeviceError(f"malformed FB_CRC reply: type 0x{reply.type:02x}, {len(reply.payload)} bytes")
+        return struct.unpack("<I", reply.payload[1:5])[0]
 
     def draw_bits(self, bits: bytes, x=0, y=0, w=W, h=H, mode=MODE_AUTO, compress=True) -> dict:
         data, flags = bits, 0

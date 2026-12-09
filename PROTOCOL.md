@@ -1,4 +1,4 @@
-# reTerminal USB display protocol (v1, firmware 0.2.1)
+# reTerminal USB display protocol (v2, firmware 0.3.0)
 
 Transport: USB-C → CH340C → ESP32-S3 UART0, 1,000,000 baud, 8N1, no flow control. Measured on macOS: 921600 garbles (CH340C divisor error); 2,000,000 drops device-to-host bytes in the macOS driver; 1,000,000 passed 160/160 replies and 40/40 raw 48 KB uploads.
 Open the port with DTR and RTS both asserted (or left at the driver default).
@@ -27,7 +27,8 @@ valid frame (for example the ESP32 boot ROM log) are ignored by both sides.
 | `01` | PING | none | ACK |
 | `02` | INFO | none | `82` INFO (JSON) |
 | `03` | STATUS | none | `83` STATUS (JSON) |
-| `10` | DRAW | see below | ACK with `{"refresh":n,"ms":n}` |
+| `04` | FB_CRC | none | ACK: `status u8`, `crc32 u32` of the 48000-byte framebuffer (1 = black). Since v2 |
+| `10` | DRAW | see below | ACK with `{"refresh":n,"ms":n,"blit_ms":n,"refresh_ms":n}` (`blit_ms`, `refresh_ms` since v2) |
 | `11` | REFRESH | `mode u8` | ACK |
 | `12` | CLEAR | none | ACK (white screen, full refresh) |
 | `20` | LED | `on u8` | ACK |
@@ -61,6 +62,7 @@ ghosting.
 | `84` | HELLO | INFO JSON, sent once at boot |
 | `85` | ONLINE | none. Sent before handling the first valid frame after the offline banner was drawn, so the host can redraw |
 | `90` | BUTTON | `key u8` (0 green, 1 middle, 2 left), `kind u8` (0 short, 1 long ≥ 1 s), `held_ms u16` |
+| `91` | LOG | UTF-8 text, e.g. a fatal startup error |
 
 ACK status codes: 0 ok, 1 bad CRC, 2 bad length, 3 unknown command, 4 bad
 arguments, 5 decode error, 6 no memory.
