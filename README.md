@@ -60,6 +60,20 @@ curl -X POST localhost:8787/html -d '{"url":"http://localhost:3000/dashboard"}'
 curl -N localhost:8787/events
 ```
 
+## LaraPaper server (local container)
+
+```bash
+server/larapaper.sh up        # first run creates config, volumes and the container
+server/larapaper.sh status | logs | down | update
+```
+
+Runs `ghcr.io/usetrmnl/larapaper` in Apple's `container` runtime
+(`brew install container`), published on port 4567 on all interfaces. The
+APP_KEY and APP_URL live in `~/.config/reterminal-usb/larapaper.env` (mode
+600); data is in the `larapaper-db` and `larapaper-images` volumes. The
+script chowns new volumes to UID 82, because Apple's runtime creates them
+root-owned and LaraPaper runs as www-data.
+
 ## TRMNL / BYOS bridge
 
 ```bash
