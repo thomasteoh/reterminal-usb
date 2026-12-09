@@ -4,7 +4,7 @@ Custom firmware that turns a Seeed reTerminal E1001 into a USB-driven e-paper
 display. The Mac renders; the device draws and reports buttons and sensors.
 
 ```
-firmware/   PlatformIO project (ESP32-S3, Arduino, GxEPD2)
+firmware/   PlatformIO project (ESP32-S3, Arduino, GxEPD2_4G)
 host/       Python client (reterminal.py), daemon + HTTP API (daemon.py),
             TRMNL bridge (trmnl_bridge.py), launchd scripts, tests
 backup/     Verified full-flash backup of the stock SenseCraft firmware
@@ -41,9 +41,9 @@ host/launchd/install.sh                          # run at login (uninstall.sh to
 | `GET /status`, `GET /info` | | Device status (sensors, battery, counters) and info. `in_sync`: device framebuffer CRC equals the daemon's copy (`null` until something is drawn) |
 | `GET /screen.png` | | What the daemon believes is on the panel |
 | `GET /events` | | Server-Sent Events: `button`, `connected`, `disconnected`, `rebooted` |
-| `POST /screen?mode=&dither=&x=&y=&w=&h=` | image bytes | Scale, dither and draw (full screen or a region; `x` multiple of 8) |
+| `POST /screen?mode=&dither=&grey=&x=&y=&w=&h=` | image bytes | Scale, dither and draw (full screen or a region; `x` multiple of 8). `grey=1`: 4 grey levels, full screen only |
 | `POST /text` | `{"text", "size", "mode"}` | Centered text |
-| `POST /html` | `{"html"}` or `{"url"}`, `wait_ms`, `mode` | Render with headless Chromium at 800x480, then draw |
+| `POST /html` | `{"html"}` or `{"url"}`, `wait_ms`, `mode`, `grey` | Render with headless Chromium at 800x480, then draw |
 | `POST /led`, `/buzz`, `/refresh`, `/clear` | `{"on"}`, `{"hz","ms"}`, `{"mode"}` | |
 
 `mode` is `auto` (partial, with a full refresh every 10), `full`, `partial` or `none`.
@@ -87,8 +87,10 @@ MAC) for a BYOS server such as LaraPaper or Terminus: `/api/setup`, then
 screen. The API key is stored in `~/.config/reterminal-usb/trmnl.json` (mode
 600). On the server, enable auto-join or add the device by MAC.
 
-Tested against a mock server that follows the official firmware's requests;
-not yet against a live LaraPaper or Terminus.
+The bridge also sends `Model-Id: seeed_e1001`, which LaraPaper uses at
+auto-join to pick its 2-bit E1001 model. Set the device's palette to `gray-4`
+in LaraPaper for 4-level grey screens; 2-bit images are drawn as grey, 1-bit
+ones as before. Tested against a mock server and a live LaraPaper.
 
 ## CLI
 
@@ -97,7 +99,7 @@ For quick tests without the daemon (stop the daemon first: one process owns the 
 ```bash
 cd host
 .venv/bin/python reterminal.py info | status | ping | test | clear | settime | events
-.venv/bin/python reterminal.py draw photo.jpg [--full|--partial] [--no-dither]
+.venv/bin/python reterminal.py draw photo.jpg [--full|--partial] [--no-dither] [--grey]
 .venv/bin/python reterminal.py text "Hello\nworld" --size 80
 .venv/bin/python reterminal.py led on|off
 .venv/bin/python reterminal.py buzz 2700 100
@@ -115,7 +117,8 @@ cd host && .venv/bin/python -m unittest discover -s tests   # no hardware needed
 
 | Operation | Time |
 |---|---|
-| Full-screen refresh (test pattern, 16 KB compressed) | 1.95 s panel + ~0.2 s transfer |
+| Full-screen refresh (test pattern, 16 KB compressed) | 2.3 s panel + ~0.2 s transfer |
+| Full-screen 4-level grey | 3.35 s panel + ~0.1-0.5 s transfer |
 | Partial update, 240x64 region | 0.93 s, all of it the panel's partial waveform |
 | Copy a frame into the device framebuffer | 2 ms |
 | Raw (incompressible) 48 KB frame transfer | 0.55 s |
@@ -124,7 +127,9 @@ cd host && .venv/bin/python -m unittest discover -s tests   # no hardware needed
 
 Partial refresh time is the UC8179 controller busy with its OTP fast-partial
 waveform (GxEPD2 quotes 450 ms; this panel takes ~930 ms). Shortening it means
-custom LUTs, which trade speed for ghosting; not attempted.
+custom LUTs, which trade speed for ghosting; not attempted. Full refreshes
+are ~0.35 s slower than with plain GxEPD2 (1.95 s): GxEPD2_4G, needed for
+grey, re-initialises the controller before each one.
 
 ## Link notes (macOS + CH340C)
 

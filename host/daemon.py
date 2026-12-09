@@ -64,7 +64,8 @@ class DeviceWorker(threading.Thread):
         self.connected = threading.Event()
         self.info: dict = {}
         self.last_error = ""
-        self.composite = Image.new("1", (rt.W, rt.H), 1)  # what we believe is on the panel
+        # What we believe is on the panel: L mode, only rt.GREY_LEVELS values.
+        self.composite = Image.new("L", (rt.W, rt.H), 255)
         self.has_content = False
         self.state_file = state_file
         self._load_composite()
@@ -102,17 +103,36 @@ class DeviceWorker(threading.Thread):
             except queue.Full:
                 pass
 
-    def draw(self, img: Image.Image, mode=rt.MODE_AUTO, dither=True, x=0, y=0, w=rt.W, h=rt.H) -> dict:
-        """Render on this thread's caller, send on the device thread."""
+    def supports_grey(self) -> bool:
+        return int((self.info or {}).get("proto", 0)) >= rt.GREY_PROTO
+
+    def draw(self, img: Image.Image, mode=rt.MODE_AUTO, dither=True, x=0, y=0, w=rt.W, h=rt.H,
+             grey=False) -> dict:
+        """Render on this thread's caller, send on the device thread. grey:
+        4-level full-screen draw (falls back to dithered 1bpp on a region or
+        on firmware without grey support)."""
         if img.size != (w, h):
             img = rt.fit_image(img, (w, h))
-        bits = rt.to_bits(img, dither)
+        if grey and (x, y, w, h) == (0, 0, rt.W, rt.H) and self.supports_grey():
+            q = rt.quantize_grey(img, dither)
+            data = rt.to_grey2(q, dither=False)
+
+            def grey_job(d: rt.Device):
+                result = d.draw_grey(data, mode)
+                with self._lock:
+                    self.composite = q
+                    self.has_content = True
+                self._save_composite()
+                return result
+
+            return self.submit(grey_job, timeout=60)
+        bits = rt.to_bits(img, dither or grey)
 
         def job(d: rt.Device):
             result = d.draw_bits(bits, x, y, w, h, mode)
             region = Image.frombytes("1", (w, h), bytes(b ^ 0xFF for b in bits))
             with self._lock:
-                self.composite.paste(region, (x, y))
+                self.composite.paste(region.convert("L"), (x, y))
                 self.has_content = True
             self._save_composite()
             return result
@@ -126,7 +146,7 @@ class DeviceWorker(threading.Thread):
         try:
             img = Image.open(self.state_file)
             if img.size == (rt.W, rt.H):
-                self.composite = img.convert("1")
+                self.composite = rt.quantize_grey(img, dither=False)
                 self.has_content = True
         except (OSError, ValueError):
             pass
@@ -145,7 +165,7 @@ class DeviceWorker(threading.Thread):
 
     def clear_composite(self):
         with self._lock:
-            self.composite = Image.new("1", (rt.W, rt.H), 1)
+            self.composite = Image.new("L", (rt.W, rt.H), 255)
             self.has_content = False
         if self.state_file:
             self.state_file.unlink(missing_ok=True)
@@ -163,14 +183,17 @@ class DeviceWorker(threading.Thread):
         with self._lock:
             if not self.has_content:
                 return None
-            bits = rt.to_bits(self.composite.convert("L"), dither=False)
+            bits = rt.to_bits(self.composite, dither=False)  # threshold, as the firmware does
+            grey = rt.to_grey2(self.composite, dither=False) \
+                if self.supports_grey() and rt.has_grey(self.composite) else None
         try:
-            device_crc = d.fb_crc()
+            if d.fb_crc() != zlib.crc32(bits):
+                return False
+            return grey is None or d.fb_crc(grey=True) == zlib.crc32(grey)
         except rt.DeviceError as e:
             if e.code == rt.ST_UNKNOWN:
                 return None
             raise
-        return device_crc == zlib.crc32(bits)
 
     def screen_png(self) -> bytes:
         with self._lock:
@@ -239,8 +262,11 @@ class DeviceWorker(threading.Thread):
         with self._lock:
             if not self.has_content and not clear_banner:
                 return
-            bits = rt.to_bits(self.composite.convert("L"), dither=False)
-        self.dev.draw_bits(bits, mode=rt.MODE_FULL)
+            img = self.composite.copy()
+        if self.supports_grey() and rt.has_grey(img):
+            self.dev.draw_grey(rt.to_grey2(img, dither=False), mode=rt.MODE_FULL)
+        else:
+            self.dev.draw_bits(rt.to_bits(img, dither=False), mode=rt.MODE_FULL)
         log.info("restored screen")
 
     def _disconnected(self, why: str):
@@ -499,7 +525,8 @@ def make_handler(worker: DeviceWorker, renderer: HtmlRenderer, max_body: int = 2
                     img = Image.open(io.BytesIO(body))
                     x, y = int(q.get("x", 0)), int(q.get("y", 0))
                     w, h = int(q.get("w", rt.W - x)), int(q.get("h", rt.H - y))
-                    return worker.draw(img, self._mode(q.get("mode")), q.get("dither", "1") != "0", x, y, w, h)
+                    return worker.draw(img, self._mode(q.get("mode")), q.get("dither", "1") != "0", x, y, w, h,
+                                       grey=q.get("grey", "0") == "1")
                 self._run(screen)
             elif path == "/text":
                 def text():
@@ -515,7 +542,8 @@ def make_handler(worker: DeviceWorker, renderer: HtmlRenderer, max_body: int = 2
                     if b.get("url") and urlsplit(str(b["url"])).scheme not in ("http", "https"):
                         raise ValueError("url must be http or https")
                     img = renderer.render(b.get("html"), b.get("url"), int(b.get("wait_ms", 0)))
-                    return worker.draw(img, self._mode(b.get("mode")), dither=bool(b.get("dither", True)))
+                    return worker.draw(img, self._mode(b.get("mode")), dither=bool(b.get("dither", True)),
+                                       grey=bool(b.get("grey", False)))
                 self._run(html)
             elif path == "/led":
                 def led():

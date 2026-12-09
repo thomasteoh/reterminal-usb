@@ -47,6 +47,7 @@ class FakeSerial:
 
     def __init__(self, extra_before_reply=b"", error_status=None, fb=None, fb_crc_supported=True):
         self.fb = fb if fb is not None else bytes(48000)
+        self.grey = b"\xff" * 96000
         self.fb_crc_supported = fb_crc_supported
         self.out = bytearray()
         self.inbox = bytearray()
@@ -68,7 +69,8 @@ class FakeSerial:
             self.inbox += frame(rt.T_ACK, seq, bytes([self.error_status]) + b"nope")
         elif type_ == rt.T_FB_CRC:
             if self.fb_crc_supported:
-                self.inbox += frame(rt.T_ACK, seq, b"\x00" + struct.pack("<I", zlib.crc32(self.fb)))
+                buf = self.grey if payload[:1] == b"\x01" else self.fb
+                self.inbox += frame(rt.T_ACK, seq, b"\x00" + struct.pack("<I", zlib.crc32(buf)))
             else:
                 self.inbox += frame(rt.T_ACK, seq, bytes([rt.ST_UNKNOWN]))
         elif type_ == rt.T_INFO:
@@ -219,6 +221,97 @@ class InSync(unittest.TestCase):
         self.assertEqual(cm.exception.code, 4)
 
 
+def grey_image():
+    img = Image.new("L", (rt.W, rt.H), 255)
+    for i, v in enumerate(rt.GREY_LEVELS):
+        img.paste(v, (i * 200, 0, i * 200 + 200, 240))
+    return img
+
+
+class Grey(unittest.TestCase):
+    def worker(self, proto=3, dev=None):
+        w = daemon.DeviceWorker(None, 1000000, state_file=None)
+        w.info = {"proto": proto}
+        w.dev = dev or fake_device()
+        w.submit = lambda fn, timeout=60: fn(w.dev)
+        return w
+
+    def test_to_grey2_levels_and_order(self):
+        img = Image.new("L", (8, 1))
+        img.putdata([0, 85, 170, 255, 255, 170, 85, 0])
+        self.assertEqual(rt.to_grey2(img, dither=False), bytes([0b00011011, 0b11100100]))
+
+    def test_quantize_maps_to_nearest_level(self):
+        img = Image.new("L", (4, 1))
+        img.putdata([30, 100, 200, 250])
+        self.assertEqual(list(rt.quantize_grey(img, dither=False).getdata()), [0, 85, 170, 255])
+
+    def test_has_grey(self):
+        self.assertTrue(rt.has_grey(grey_image()))
+        self.assertFalse(rt.has_grey(Image.new("1", (8, 8))))
+        self.assertFalse(rt.has_grey(Image.new("L", (8, 8), 255)))
+
+    def test_draw_grey_sets_flag_and_full_region(self):
+        dev = fake_device()
+        data = rt.to_grey2(grey_image(), dither=False)
+        dev.draw_grey(data)
+        x, y, w, h, mode, flags, body = dev.ser.last_draw
+        self.assertEqual((x, y, w, h), (0, 0, rt.W, rt.H))
+        self.assertTrue(flags & rt.FLAG_GREY2)
+        self.assertEqual(unpackbits(body, len(data)) if flags & rt.FLAG_PACKBITS else body, data)
+
+    def test_worker_grey_draw_on_grey_firmware(self):
+        w = self.worker(proto=3)
+        w.draw(grey_image(), dither=False, grey=True)
+        self.assertTrue(w.dev.ser.last_draw[5] & rt.FLAG_GREY2)
+        self.assertEqual(sorted(c for _, c in w.composite.getcolors()), list(rt.GREY_LEVELS))
+
+    def test_worker_grey_falls_back_on_old_firmware(self):
+        w = self.worker(proto=2)
+        w.draw(grey_image(), dither=False, grey=True)
+        flags = w.dev.ser.last_draw[5]
+        self.assertFalse(flags & rt.FLAG_GREY2)
+        self.assertFalse(rt.has_grey(w.composite))
+
+    def test_worker_grey_region_falls_back_to_1bpp(self):
+        w = self.worker(proto=3)
+        w.draw(Image.new("L", (64, 32), 128), x=16, y=8, w=64, h=32, grey=True)
+        self.assertFalse(w.dev.ser.last_draw[5] & rt.FLAG_GREY2)
+
+    def test_in_sync_checks_grey_buffer(self):
+        img = rt.quantize_grey(grey_image(), dither=False)
+        dev = fake_device(fb=rt.to_bits(img, dither=False))
+        dev.ser.grey = rt.to_grey2(img, dither=False)
+        w = self.worker(dev=dev)
+        w.composite, w.has_content = img, True
+        self.assertTrue(w.in_sync(dev))
+        # Same threshold, different grey: 1bpp CRC matches, grey CRC must not.
+        other = img.copy()
+        other.paste(85, (0, 0, 200, 240))  # level 0 -> 1, both black after threshold
+        w.composite = other
+        self.assertFalse(w.in_sync(dev))
+
+    def test_threshold_matches_firmware(self):
+        # Firmware: levels 0,1 black; 2,3 white.
+        img = Image.new("L", (8, 1))
+        img.putdata([0, 85, 170, 255] * 2)
+        self.assertEqual(rt.to_bits(img, dither=False), bytes([0b11001100]))
+
+    def test_restore_uses_grey_when_supported(self):
+        for proto, expect_grey in ((3, True), (2, False)):
+            w = self.worker(proto=proto)
+            w.composite, w.has_content = rt.quantize_grey(grey_image(), dither=False), True
+            w._restore()
+            self.assertEqual(bool(w.dev.ser.last_draw[5] & rt.FLAG_GREY2), expect_grey)
+
+    def test_old_1bit_state_file_loads(self):
+        path = Path(tempfile.mkdtemp()) / "screen.png"
+        Image.new("1", (rt.W, rt.H), 0).save(path)
+        w = daemon.DeviceWorker(None, 1000000, state_file=path)
+        self.assertEqual(w.composite.mode, "L")
+        self.assertEqual(w.composite.getcolors(), [(rt.W * rt.H, 0)])
+
+
 class WorkerRestore(unittest.TestCase):
     class Dev:
         def __init__(self):
@@ -271,10 +364,11 @@ class FakeWorker:
         self._lock = threading.Lock()
         self.subs = []
 
-    def draw(self, img, mode=rt.MODE_AUTO, dither=True, x=0, y=0, w=rt.W, h=rt.H):
+    def draw(self, img, mode=rt.MODE_AUTO, dither=True, x=0, y=0, w=rt.W, h=rt.H, grey=False):
         if not self.connected.is_set():
             raise daemon.NotConnected("unplugged")
         self.draws.append((img.size, mode, dither, x, y, w, h))
+        self.grey_draws = getattr(self, "grey_draws", []) + [grey]
         return {"refresh": mode}
 
     def submit(self, fn, timeout=60):
@@ -387,6 +481,7 @@ class MockByos:
         self.register = register
         self.requests = []
         self.filename = "screen-1"
+        self.image = None
         outer = self
 
         class H(BaseHTTPRequestHandler):
@@ -404,7 +499,7 @@ class MockByos:
                     return self._json(200, {"status": 0, "image_url": f"{outer.base}/img/{outer.filename}.png",
                                             "filename": outer.filename, "refresh_rate": 600})
                 if self.path.startswith("/img/"):
-                    body = png_bytes((rt.W, rt.H))
+                    body = outer.image or png_bytes((rt.W, rt.H))
                     self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers()
                     self.wfile.write(body)
                     return
@@ -425,6 +520,19 @@ class Bridge(unittest.TestCase):
         self.addCleanup(server.srv.shutdown)
         tmp = Path(tempfile.mkdtemp()) / "trmnl.json"
         return trmnl_bridge.TrmnlBridge(server.base, FakeWorker(), state_file=tmp), tmp
+
+    def test_grey_server_image_drawn_as_grey(self):
+        server = MockByos()
+        buf = io.BytesIO()
+        grey_image().save(buf, "PNG")
+        server.image = buf.getvalue()
+        b, _ = self.make(server)
+        b.setup()
+        b.poll(900)
+        self.assertEqual(b.worker.grey_draws, [True])
+        setup_headers = next(h for p, h in server.requests if p == "/api/setup")
+        self.assertEqual(setup_headers.get("model-id"), "seeed_e1001")
+        self.assertFalse(b.worker.draws[0][2], "already-quantised image must not be dithered")
 
     def test_setup_then_display_draws_once_per_filename(self):
         server = MockByos()

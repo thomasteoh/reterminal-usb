@@ -7,12 +7,12 @@
 #include <SPI.h>
 #include <Wire.h>
 #include <WiFi.h>
-#include <GxEPD2_BW.h>  // for the panel driver; we keep our own canvas
+#include <GxEPD2_4G_BW.h>  // panel driver with 4-level grey support; we keep our own canvas
 #include <Fonts/FreeSansBold18pt7b.h>
 #include <Fonts/FreeSans12pt7b.h>
 
-#define FW_VERSION "0.3.0"
-#define PROTO_VERSION 2  // 2: FB_CRC, timing fields in DRAW ACK
+#define FW_VERSION "0.4.0"
+#define PROTO_VERSION 3  // 2: FB_CRC, timing fields in DRAW ACK; 3: 4-level grey
 
 #ifndef LINK_BAUD
 #define LINK_BAUD 1000000
@@ -49,8 +49,8 @@ enum : uint8_t {
   ST_OK = 0, ST_BAD_CRC = 1, ST_BAD_LEN = 2, ST_UNKNOWN = 3,
   ST_BAD_ARGS = 4, ST_DECODE = 5, ST_NO_MEM = 6,
 };
-enum : uint8_t { MODE_AUTO = 0, MODE_FULL = 1, MODE_PARTIAL = 2, MODE_NONE = 3 };
-static const uint8_t FLAG_PACKBITS = 0x01;
+enum : uint8_t { MODE_AUTO = 0, MODE_FULL = 1, MODE_PARTIAL = 2, MODE_NONE = 3, REFRESH_GREY = 4 };
+static const uint8_t FLAG_PACKBITS = 0x01, FLAG_GREY2 = 0x02;
 static const uint32_t MAX_PAYLOAD = 128 * 1024;
 
 // Our framebuffer is a GFXcanvas1: 1 bit per pixel, MSB first, 100 bytes per
@@ -62,7 +62,12 @@ static const uint16_t C_BLACK = 1, C_WHITE = 0;
 SPIClass epdSpi(HSPI);
 
 static uint8_t *rxBuf = nullptr;    // payload being received
-static uint8_t *pixBuf = nullptr;   // decoded 1bpp pixels
+static uint8_t *pixBuf = nullptr;   // decoded pixels (up to 2bpp full screen)
+// Grey screens: 2 bits per pixel, 0 black .. 3 white, MSB first. While one is
+// up (greyActive), the canvas holds its threshold (levels 0-1 black) for
+// FB_CRC and 1bpp draws are merged into it, so the grey survives overlays.
+static uint8_t *greyBuf = nullptr;
+static bool greyActive = false;
 static uint32_t partialsSinceFull = 0;
 static uint32_t fullEvery = 10;     // force a full refresh after N partials
 static bool firstDraw = true;
@@ -249,9 +254,39 @@ static void blitRegion(int x, int y, int w, int h, const uint8_t *bits) {
   }
 }
 
+// Copy a canvas region (1bpp) into the grey buffer: black -> 0, white -> 3.
+static void canvasToGrey(int x, int y, int w, int h) {
+  const uint8_t *fb = canvas->getBuffer();
+  for (int row = y; row < y + h; row++)
+    for (int col = x; col < x + w; col++) {
+      bool black = fb[row * (W / 8) + col / 8] & (0x80 >> (col % 8));
+      uint8_t *g = greyBuf + row * (W / 4) + col / 4;
+      int sh = 6 - 2 * (col % 4);
+      *g = (*g & ~(3 << sh)) | ((black ? 0 : 3) << sh);
+    }
+}
+// Canvas = threshold of the grey buffer (levels 0,1 black; 2,3 white).
+static void greyToCanvas() {
+  uint8_t *fb = canvas->getBuffer();
+  for (uint32_t i = 0; i < (uint32_t)W * H / 8; i++) {
+    uint8_t a = greyBuf[2 * i], b = greyBuf[2 * i + 1], out = 0;
+    for (int k = 0; k < 4; k++) out |= ((a >> (6 - 2 * k)) & 2) ? 0 : (0x80 >> k);
+    for (int k = 0; k < 4; k++) out |= ((b >> (6 - 2 * k)) & 2) ? 0 : (0x08 >> k);
+    fb[i] = out;
+  }
+}
+
 // Returns the refresh actually used.
 static uint8_t refresh(uint8_t mode, int x, int y, int w, int h) {
   if (mode == MODE_NONE) return MODE_NONE;
+  if (greyActive) {  // grey refresh is full-screen only
+    epd.writeImage_4G(greyBuf, 2, 0, 0, W, H, false);
+    epd.refresh(false);
+    epd.powerOff();
+    partialsSinceFull = 0;
+    firstDraw = false;
+    return REFRESH_GREY;
+  }
   bool full = mode == MODE_FULL || firstDraw ||
               (mode == MODE_AUTO && partialsSinceFull >= fullEvery);
   const uint8_t *fb = canvas->getBuffer();
@@ -313,6 +348,7 @@ static void drawOfflineBanner() {
   canvas->setCursor(16, BY + 28);
   canvas->print(text);
   canvas->setTextColor(C_BLACK);
+  if (greyActive) canvasToGrey(0, BY, W, 40);
   refresh(MODE_PARTIAL, 0, BY, W, 40);
 }
 
@@ -324,7 +360,7 @@ static String infoJson() {
   String s = "{\"fw\":\"" FW_VERSION "\",\"proto\":";
   s += PROTO_VERSION;
   s += ",\"model\":\"reterminal_e1001\",\"mac\":\"" + WiFi.macAddress() + "\"";
-  s += ",\"width\":" + String(W) + ",\"height\":" + String(H) + ",\"bpp\":1";
+  s += ",\"width\":" + String(W) + ",\"height\":" + String(H) + ",\"bpp\":1,\"grey_levels\":4";
   s += ",\"max_payload\":" + String(MAX_PAYLOAD) + "}";
   return s;
 }
@@ -345,6 +381,7 @@ static String statusJson() {
   s += ",\"crc_errors\":" + String(crcErrors);
   s += ",\"partials_since_full\":" + String(partialsSinceFull);
   s += ",\"full_every\":" + String(fullEvery);
+  s += ",\"grey_active\":" + String(greyActive ? "true" : "false");
   s += ",\"offline_after_s\":" + String(offlineAfterS);
   s += ",\"offline_shown\":" + String(offlineShown ? "true" : "false");
   s += ",\"utc_offset_min\":" + String(utcOffsetMin);
@@ -357,9 +394,12 @@ static void handleDraw(uint8_t seq, const uint8_t *p, uint32_t len) {
   if (len < 10) return sendAck(seq, ST_BAD_LEN);
   int x = rd16(p), y = rd16(p + 2), w = rd16(p + 4), h = rd16(p + 6);
   uint8_t mode = p[8], flags = p[9];
+  bool grey = flags & FLAG_GREY2;
+  bool fullScreen = x == 0 && y == 0 && w == W && h == H;
   if (w == 0 || h == 0 || x + w > W || y + h > H || (x % 8) != 0)
     return sendAck(seq, ST_BAD_ARGS, "region out of bounds or x not multiple of 8");
-  uint32_t need = (uint32_t)((w + 7) / 8) * h;
+  if (grey && !fullScreen) return sendAck(seq, ST_BAD_ARGS, "grey draws must be full screen");
+  uint32_t need = grey ? (uint32_t)W * H / 4 : (uint32_t)((w + 7) / 8) * h;
   const uint8_t *data = p + 10;
   uint32_t dataLen = len - 10;
   const uint8_t *bits;
@@ -371,7 +411,20 @@ static void handleDraw(uint8_t seq, const uint8_t *p, uint32_t len) {
     bits = data;
   }
   uint32_t t0 = millis();
-  blitRegion(x, y, w, h, bits);
+  if (grey) {
+    memcpy(greyBuf, bits, need);
+    greyActive = true;
+    greyToCanvas();
+  } else {
+    blitRegion(x, y, w, h, bits);
+    if (greyActive) {
+      if (fullScreen) {  // a whole 1bpp screen ends grey mode; the driver
+        greyActive = false;  // then needs a full refresh, so report one
+        firstDraw = true;
+      }
+      else canvasToGrey(x, y, w, h);
+    }
+  }
   uint32_t t1 = millis();
   uint8_t used = refresh(mode, x, y, w, h);
   uint32_t t2 = millis();
@@ -387,8 +440,9 @@ static void handleFrame(uint8_t type, uint8_t seq, const uint8_t *p, uint32_t le
     case T_PING: sendFrame(T_ACK, seq, (const uint8_t *)"\0", 1); break;
     case T_INFO: sendText(T_INFO_R, seq, infoJson()); break;
     case T_STATUS: sendText(T_STATUS_R, seq, statusJson()); break;
-    case T_FB_CRC: {  // CRC32 of the whole framebuffer, wire polarity (1 = black)
-      uint32_t c = crcUpdate(0, canvas->getBuffer(), W * H / 8);
+    case T_FB_CRC: {  // CRC32 of the 1bpp framebuffer (1 = black), or with p[0]=1 the grey one
+      uint32_t c = (len >= 1 && p[0] == 1) ? crcUpdate(0, greyBuf, W * H / 4)
+                                            : crcUpdate(0, canvas->getBuffer(), W * H / 8);
       uint8_t r[5] = {ST_OK, (uint8_t)c, (uint8_t)(c >> 8), (uint8_t)(c >> 16), (uint8_t)(c >> 24)};
       sendFrame(T_ACK, seq, r, 5);
       break;
@@ -402,6 +456,7 @@ static void handleFrame(uint8_t type, uint8_t seq, const uint8_t *p, uint32_t le
       break;
     }
     case T_CLEAR:
+      greyActive = false;
       canvas->fillScreen(C_WHITE);
       refresh(MODE_FULL, 0, 0, W, H);
       sendAck(seq, ST_OK);
@@ -483,7 +538,8 @@ void setup() {
   Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL, 100000);
 
   rxBuf = (uint8_t *)ps_malloc(MAX_PAYLOAD);
-  pixBuf = (uint8_t *)ps_malloc(W * H / 8);
+  pixBuf = (uint8_t *)ps_malloc(W * H / 4);
+  greyBuf = (uint8_t *)ps_malloc(W * H / 4);
 
   epdSpi.begin(PIN_EPD_SCK, -1, PIN_EPD_MOSI, -1);
   epd.selectSPI(epdSpi, SPISettings(4000000, MSBFIRST, SPI_MODE0));
@@ -491,7 +547,7 @@ void setup() {
   // GFXcanvas1 mallocs its 48 KB buffer; with PSRAM enabled, allocations
   // this large land in PSRAM.
   canvas = new GFXcanvas1(W, H);
-  if (!canvas || !canvas->getBuffer()) {
+  if (!canvas || !canvas->getBuffer() || !rxBuf || !pixBuf || !greyBuf) {
     // Cannot work without a framebuffer: say so on the wire and blink.
     for (bool on = true;; on = !on) {
       setLed(on);

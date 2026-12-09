@@ -33,6 +33,9 @@ log = logging.getLogger("reterminal.trmnl")
 
 FW_VERSION = "1.6.10"   # what we report; servers gate features on it
 MODEL = "reterminal_e1001"
+# LaraPaper picks the device model (size, bit depth, palettes) from this
+# header at auto-join; seeed_e1001 is its 800x480 2-bit model for this panel.
+MODEL_ID = "seeed_e1001"
 STATE_FILE = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "reterminal-usb" / "trmnl.json"
 FAST_POLL_S = 30        # not registered / server error
 MIN_REFRESH_S = 30
@@ -93,7 +96,7 @@ class TrmnlBridge(threading.Thread):
     # -- protocol --
     def setup(self) -> bool:
         code, body = self._get("/api/setup", {
-            "ID": self._mac(), "Model": MODEL, "FW-Version": FW_VERSION,
+            "ID": self._mac(), "Model": MODEL, "Model-Id": MODEL_ID, "FW-Version": FW_VERSION,
             "Width": rt.W, "Height": rt.H, "RSSI": 0, "Content-Type": "application/json",
         })
         data = _json(body)
@@ -140,10 +143,11 @@ class TrmnlBridge(threading.Thread):
         if code != 200:
             raise IOError(f"image download failed: http {code}")
         img = Image.open(io.BytesIO(body))
-        # 1-bit server images go through as-is; anything with grays (e.g. 2-bit
-        # 4-level screens) or the wrong size is dithered.
-        dither = img.convert("L").getcolors(2) is None or img.size != (rt.W, rt.H)
-        result = self.worker.draw(img, rt.MODE_AUTO, dither=dither)
+        # Server images are already quantised: 1-bit ones go through as-is,
+        # 2-bit ones as 4-level grey (dithered to 1-bit on firmware without
+        # grey). Only a wrong-size image is resampled, and so dithered.
+        resized = img.size != (rt.W, rt.H)
+        result = self.worker.draw(img, rt.MODE_AUTO, dither=resized, grey=rt.has_grey(img))
         log.info("drew %s (%s)", image_url.rsplit("/", 1)[-1], result)
 
     def _on_button(self, q):

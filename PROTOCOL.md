@@ -1,4 +1,4 @@
-# reTerminal USB display protocol (v2, firmware 0.3.0)
+# reTerminal USB display protocol (v3, firmware 0.4.0)
 
 Transport: USB-C → CH340C → ESP32-S3 UART0, 1,000,000 baud, 8N1, no flow control. Measured on macOS: 921600 garbles (CH340C divisor error); 2,000,000 drops device-to-host bytes in the macOS driver; 1,000,000 passed 160/160 replies and 40/40 raw 48 KB uploads.
 Open the port with DTR and RTS both asserted (or left at the driver default).
@@ -27,7 +27,7 @@ valid frame (for example the ESP32 boot ROM log) are ignored by both sides.
 | `01` | PING | none | ACK |
 | `02` | INFO | none | `82` INFO (JSON) |
 | `03` | STATUS | none | `83` STATUS (JSON) |
-| `04` | FB_CRC | none | ACK: `status u8`, `crc32 u32` of the 48000-byte framebuffer (1 = black). Since v2 |
+| `04` | FB_CRC | optional `which u8` (0 = 1bpp, 1 = grey) | ACK: `status u8`, `crc32 u32` of the 48000-byte 1bpp framebuffer (1 = black), or with `which` = 1 of the 96000-byte grey buffer. Since v2; grey since v3 |
 | `10` | DRAW | see below | ACK with `{"refresh":n,"ms":n,"blit_ms":n,"refresh_ms":n}` (`blit_ms`, `refresh_ms` since v2) |
 | `11` | REFRESH | `mode u8` | ACK |
 | `12` | CLEAR | none | ACK (white screen, full refresh) |
@@ -45,20 +45,29 @@ valid frame (for example the ESP32 boot ROM log) are ignored by both sides.
 | w | 2 | |
 | h | 2 | |
 | mode | 1 | 0 auto, 1 full, 2 partial, 3 none (update buffer only) |
-| flags | 1 | bit 0: data is PackBits-compressed |
-| data | rest | 1 bpp, MSB first, **1 = black**, each row padded to whole bytes |
+| flags | 1 | bit 0: data is PackBits-compressed; bit 1: 4-level grey (v3) |
+| data | rest | 1 bpp, MSB first, **1 = black**, each row padded to whole bytes. Grey: 2 bpp, 4 pixels per byte, MSB first, **0 = black .. 3 = white** |
 
 Auto mode does a partial refresh, except for the first draw after boot and
 every `full_every` partials (default 10), which get a full refresh to clear
 ghosting.
+
+### Grey (v3)
+
+A grey DRAW must cover the whole screen (0, 0, 800, 480) and always gets a
+full grey refresh (`refresh` 4 in the ACK) unless mode is 3. While a grey
+screen is up, the 1bpp framebuffer holds its threshold (levels 0-1 black,
+2-3 white), and 1bpp region draws and the offline banner are merged into the
+grey buffer and also get a grey refresh. A full-screen 1bpp draw or CLEAR
+ends grey mode; the next refresh is then a full one.
 
 ## Device → host
 
 | Type | Name | Payload |
 |---|---|---|
 | `80` | ACK | `status u8`, then optional UTF-8 text/JSON |
-| `82` | INFO | JSON: fw, proto, model, mac, width, height, bpp, max_payload |
-| `83` | STATUS | JSON: uptime_ms, temp_c, humidity, battery_mv, rtc, rtc_valid, frames_drawn, crc_errors, partials_since_full, full_every, free_heap, free_psram |
+| `82` | INFO | JSON: fw, proto, model, mac, width, height, bpp, grey_levels (v3), max_payload |
+| `83` | STATUS | JSON: uptime_ms, temp_c, humidity, battery_mv, rtc, rtc_valid, frames_drawn, crc_errors, partials_since_full, full_every, grey_active (v3), free_heap, free_psram |
 | `84` | HELLO | INFO JSON, sent once at boot |
 | `85` | ONLINE | none. Sent before handling the first valid frame after the offline banner was drawn, so the host can redraw |
 | `90` | BUTTON | `key u8` (0 green, 1 middle, 2 left), `kind u8` (0 short, 1 long ≥ 1 s), `held_ms u16` |

@@ -37,7 +37,9 @@ T_ACK, T_INFO_R, T_STATUS_R, T_HELLO, T_ONLINE = 0x80, 0x82, 0x83, 0x84, 0x85
 T_EVENT_BUTTON, T_LOG = 0x90, 0x91
 
 MODE_AUTO, MODE_FULL, MODE_PARTIAL, MODE_NONE = 0, 1, 2, 3
-FLAG_PACKBITS = 0x01
+REFRESH_GREY = 4  # reported in DRAW/REFRESH ACKs when a grey screen was refreshed
+FLAG_PACKBITS, FLAG_GREY2 = 0x01, 0x02
+GREY_PROTO = 3  # first protocol version with 4-level grey
 STATUS_NAMES = {0: "ok", 1: "bad crc", 2: "bad length", 3: "unknown command",
                 4: "bad args", 5: "decode error", 6: "no memory"}
 KEY_NAMES = {0: "green", 1: "middle", 2: "left"}
@@ -81,6 +83,34 @@ def to_bits(img: Image.Image, dither: bool = True) -> bytes:
     mono = gray.convert("1", dither=Image.Dither.FLOYDSTEINBERG if dither else Image.Dither.NONE)
     # PIL "1" mode packs 1 = white; the device wants 1 = black.
     return bytes(b ^ 0xFF for b in mono.tobytes())
+
+
+GREY_LEVELS = (0, 85, 170, 255)
+_GREY_PALETTE = Image.new("P", (1, 1))
+_INDEX_TO_LEVEL = bytes(GREY_LEVELS[min(i, 3)] for i in range(256))
+_GREY_PALETTE.putpalette([v for g in GREY_LEVELS for v in (g, g, g)] + [255, 255, 255] * 252)
+
+
+def quantize_grey(img: Image.Image, dither: bool = True) -> Image.Image:
+    """Map to the panel's 4 grey levels. Returns an L image holding only GREY_LEVELS."""
+    q = img.convert("RGB").quantize(
+        palette=_GREY_PALETTE,
+        dither=Image.Dither.FLOYDSTEINBERG if dither else Image.Dither.NONE)
+    return Image.frombytes("L", q.size, q.tobytes().translate(_INDEX_TO_LEVEL))
+
+
+def to_grey2(img: Image.Image, dither: bool = True) -> bytes:
+    """2bpp, 4 pixels per byte, MSB first, 0 = black .. 3 = white."""
+    lv = quantize_grey(img, dither).tobytes()
+    idx = lv.translate(bytes(i // 85 for i in range(256)))
+    return bytes((idx[i] << 6) | (idx[i + 1] << 4) | (idx[i + 2] << 2) | idx[i + 3]
+                 for i in range(0, len(idx), 4))
+
+
+def has_grey(img: Image.Image) -> bool:
+    """True if the image has any pixel that is neither black nor white."""
+    colors = img.convert("L").getcolors(256) or [(0, 128)]
+    return any(0 < c < 255 for _, c in colors)
 
 
 def fit_image(img: Image.Image, size=(W, H)) -> Image.Image:
@@ -231,20 +261,27 @@ class Device:
     def status(self) -> dict:
         return json.loads(self.request(T_STATUS).text)
 
-    def fb_crc(self) -> int:
+    def fb_crc(self, grey: bool = False) -> int:
         """CRC32 of the device framebuffer (1 = black), comparable with
-        zlib.crc32(to_bits(image)) for a full 800x480 image."""
-        reply = self.request(T_FB_CRC)
+        zlib.crc32(to_bits(image)) for a full 800x480 image. grey=True: CRC32 of
+        the 2bpp grey buffer, comparable with zlib.crc32(to_grey2(image)); only
+        meaningful while a grey screen is up (protocol 3+)."""
+        reply = self.request(T_FB_CRC, b"\x01" if grey else b"")
         if reply.type != T_ACK or len(reply.payload) < 5:
             raise DeviceError(f"malformed FB_CRC reply: type 0x{reply.type:02x}, {len(reply.payload)} bytes")
         return struct.unpack("<I", reply.payload[1:5])[0]
 
-    def draw_bits(self, bits: bytes, x=0, y=0, w=W, h=H, mode=MODE_AUTO, compress=True) -> dict:
-        data, flags = bits, 0
+    def draw_grey(self, data: bytes, mode=MODE_AUTO, compress=True) -> dict:
+        """Full-screen 4-level grey from to_grey2() output. Always a full
+        (grey) refresh unless mode is MODE_NONE. Needs protocol 3+."""
+        return self.draw_bits(data, mode=mode, compress=compress, _flags=FLAG_GREY2)
+
+    def draw_bits(self, bits: bytes, x=0, y=0, w=W, h=H, mode=MODE_AUTO, compress=True, _flags=0) -> dict:
+        data, flags = bits, _flags
         if compress:
             packed = packbits(bits)
             if len(packed) < len(bits):
-                data, flags = packed, FLAG_PACKBITS
+                data, flags = packed, _flags | FLAG_PACKBITS
         head = struct.pack("<HHHHBB", x, y, w, h, mode, flags)
         reply = self.request(T_DRAW, head + data, timeout=30)
         result = json.loads(reply.payload[1:] or b"{}")
@@ -334,6 +371,7 @@ def main(argv=None):
     p = sub.add_parser("draw"); p.add_argument("image")
     p.add_argument("--full", action="store_true"); p.add_argument("--partial", action="store_true")
     p.add_argument("--no-dither", action="store_true")
+    p.add_argument("--grey", action="store_true", help="4-level grey, full refresh (firmware 0.4+)")
     p = sub.add_parser("text"); p.add_argument("text"); p.add_argument("--size", type=int, default=64)
     p.add_argument("--full", action="store_true")
     p = sub.add_parser("led"); p.add_argument("state", choices=["on", "off"])
@@ -351,7 +389,11 @@ def main(argv=None):
             print(f"pong in {d.ping():.1f} ms")
         elif args.cmd == "draw":
             t = time.monotonic()
-            r = d.draw_image(args.image, mode=mode, dither=not args.no_dither)
+            if args.grey:
+                img = fit_image(Image.open(args.image))
+                r = d.draw_grey(to_grey2(img, dither=not args.no_dither), mode=mode)
+            else:
+                r = d.draw_image(args.image, mode=mode, dither=not args.no_dither)
             print(json.dumps({**r, "total_ms": round((time.monotonic() - t) * 1000)}))
         elif args.cmd == "text":
             print(json.dumps(d.draw_image(render_text(args.text.replace("\\n", "\n"), args.size), mode=mode, dither=False)))
