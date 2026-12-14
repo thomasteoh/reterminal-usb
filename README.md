@@ -2,11 +2,17 @@
 
 Custom firmware that turns a Seeed reTerminal E1001 into a USB-driven e-paper
 display. The Mac renders; the device draws and reports buttons and sensors.
+When the Mac goes away the device carries on by itself (clock, SD slideshow,
+or a Wi-Fi TRMNL client) and deep-sleeps on battery.
 
 ```
 firmware/   PlatformIO project (ESP32-S3, Arduino, GxEPD2_4G)
+            src/: main (commands), link (framing), display (panel, refresh
+            policy, saved frame), offline (clock, SD, Wi-Fi, sleep),
+            buttons, hw (sensors, RTC, battery, LED, buzzer), settings (NVS)
 host/       Python client (reterminal.py), daemon + HTTP API (daemon.py),
-            TRMNL bridge (trmnl_bridge.py), launchd scripts, tests
+            TRMNL bridge (trmnl_bridge.py), page rotation (pages.py),
+            MQTT / Home Assistant (mqtt_bridge.py), launchd scripts, tests
 backup/     Verified full-flash backup of the stock SenseCraft firmware
 PROTOCOL.md Wire format
 ```
@@ -44,9 +50,25 @@ host/launchd/install.sh                          # run at login (uninstall.sh to
 | `POST /screen?mode=&dither=&grey=&x=&y=&w=&h=` | image bytes | Scale, dither and draw (full screen or a region; `x` multiple of 8). `grey=1`: 4 grey levels, full screen only |
 | `POST /text` | `{"text", "size", "mode"}` | Centered text |
 | `POST /html` | `{"html"}` or `{"url"}`, `wait_ms`, `mode`, `grey` | Render with headless Chromium at 800x480, then draw |
-| `POST /led`, `/buzz`, `/refresh`, `/clear` | `{"on"}`, `{"hz","ms"}`, `{"mode"}` | |
+| `POST /led` | `{"on"}`, or `{"on":true,"on_ms","off_ms","count"}` to blink | |
+| `POST /buzz` | `{"hz","ms"}`, `{"melody":"chime"}` or `{"notes":[[hz,ms],...]}` | Melodies: chime, alert, error, success |
+| `POST /refresh`, `/clear` | `{"mode"}` | |
+| `GET /settings`, `POST /settings` | JSON object | Device settings (see PROTOCOL.md). Wi-Fi and TRMNL keys only from this Mac |
+| `GET /metrics` | | Prometheus metrics from the cached status (refreshed every 60 s) and draw counters |
 
-`mode` is `auto` (partial, with a full refresh every 10), `full`, `partial` or `none`.
+`mode` is `auto` (partial, with a full refresh when ghosting is due), `full`, `partial` or `none`.
+
+Draws are cheap when little changes. With firmware 0.5 the daemon knows what
+the device holds (it checks the framebuffer CRC after connecting): an
+unchanged screen is skipped, a 1bpp draw is cut down to the box that changed,
+and the data goes as an XOR delta against the device's buffer. A small change
+on a full screen sends a few hundred bytes. If the device's buffer turns out
+different, it refuses the delta and the daemon sends a plain draw.
+
+Events include every button gesture: `{"type":"button","key":"green","kind":"short"}`,
+kinds `short`, `long`, `double`, `hold`, `repeat`, and `combo` (key like
+`green+left`). Events arrive during refreshes, not after them. The daemon also
+publishes `status` events every 60 s.
 
 The API has no authentication. It listens on 127.0.0.1 only and refuses
 requests whose `Host` or `Origin` names another site, so web pages open in
@@ -59,6 +81,53 @@ curl -X POST localhost:8787/screen --data-binary @photo.jpg
 curl -X POST localhost:8787/html -d '{"url":"http://localhost:3000/dashboard"}'
 curl -N localhost:8787/events
 ```
+
+## Pages, MQTT, metrics
+
+```bash
+.venv/bin/python daemon.py --pages pages.json                      # rotate pages; left/green page through
+RETERMINAL_MQTT_PASSWORD=... .venv/bin/python daemon.py --mqtt mqtt://user@broker.local
+```
+
+`pages.json` format is in `host/pages.py`: URLs, HTML, images or text, each
+with its own interval, grey and mode. The file is re-read when it changes.
+`--pages` and `--trmnl` both drive the screen, so they cannot be combined.
+
+`--mqtt` publishes state (temperature, humidity, battery, USB power, offline)
+and button presses under `reterminal/<mac>/`, with Home Assistant discovery
+for sensors and device triggers, and takes commands on
+`reterminal/<mac>/cmd/{text,url,buzz,led}`. Needs `pip install paho-mqtt`.
+
+`GET /metrics` serves Prometheus metrics.
+
+## Standalone (offline) mode
+
+The daemon sets `offline_after_s` to 60, and the device stores it. When the
+host has been quiet that long, or the device boots with no host, it shows one
+of these, in order of preference (`offline_source` = `auto`):
+
+1. **Wi-Fi**: polls the TRMNL/BYOS server itself. Run the daemon with
+   `--trmnl` once (it gives the device the server URL and API key), then set
+   the Wi-Fi network: `.venv/bin/python reterminal.py wifi` (prompts for the
+   network name and password). The server URL must be `http://`.
+2. **SD card**: pictures in `/slides` on a FAT32 microSD card. Convert a folder with
+   `.venv/bin/python reterminal.py slides ~/Pictures/frame /Volumes/SD/slides`.
+3. **Clock**: a strip along the bottom with when the host went away, the
+   time, temperature, humidity and, on battery, the charge, updated each minute.
+
+On battery (`sleep` = `battery`, the default) the device deep-sleeps between
+updates with the panel unpowered, and wakes on its timer or any key. When the
+Mac comes back the daemon wakes it with a reset and restores its screen.
+Other settings (`reterminal.py settings` lists them; PROTOCOL.md explains
+them): `temp_offset`, `sd_log_s` (sensor log to the card), `clock`,
+`slide_s`, `full_every`, and so on.
+
+```bash
+.venv/bin/python reterminal.py settings                       # read
+.venv/bin/python reterminal.py settings temp_offset=-1.5 sleep=always
+```
+
+`settings` and `wifi` go through the daemon if it is running.
 
 ## LaraPaper server (local container)
 
@@ -83,8 +152,9 @@ root-owned and LaraPaper runs as www-data.
 
 The daemon acts as a TRMNL device (model `reterminal_e1001`, the E1001's own
 MAC) for a BYOS server such as LaraPaper or Terminus: `/api/setup`, then
-`/api/display` on the server's refresh rate. Any button press fetches the next
-screen. The API key is stored in `~/.config/reterminal-usb/trmnl.json` (mode
+`/api/display` on the server's refresh rate. A short, long or double press
+fetches the next screen. With firmware 0.5 it also gives the device the
+server URL and API key for its Wi-Fi fallback (`--no-device-trmnl` to opt out). The API key is stored in `~/.config/reterminal-usb/trmnl.json` (mode
 600). On the server, enable auto-join or add the device by MAC.
 
 The bridge also sends `Model-Id: seeed_e1001`, which LaraPaper uses at
@@ -98,11 +168,15 @@ For quick tests without the daemon (stop the daemon first: one process owns the 
 
 ```bash
 cd host
-.venv/bin/python reterminal.py info | status | ping | test | clear | settime | events
+.venv/bin/python reterminal.py info | status | ping | test | clear | settime | events | reset
 .venv/bin/python reterminal.py draw photo.jpg [--full|--partial] [--no-dither] [--grey]
 .venv/bin/python reterminal.py text "Hello\nworld" --size 80
-.venv/bin/python reterminal.py led on|off
+.venv/bin/python reterminal.py led on|off|blink [--on-ms 200 --off-ms 800 --count 3]
 .venv/bin/python reterminal.py buzz 2700 100
+.venv/bin/python reterminal.py melody chime          # or "880:100,0:50,1320:200"
+.venv/bin/python reterminal.py settings [KEY=VALUE ...]
+.venv/bin/python reterminal.py wifi
+.venv/bin/python reterminal.py slides SRC_DIR DEST_DIR
 ```
 
 ## Tests
@@ -111,6 +185,8 @@ cd host
 cd host && .venv/bin/python -m unittest discover -s tests   # no hardware needed
 .venv/bin/python stress.py                                  # link soak test, needs the device
 .venv/bin/python hwtest.py                                  # parser error paths + pixel readback, needs the device
+.venv/bin/python hwtest_v4.py [--sleep]                     # firmware 0.5 features; refreshes and reboots the device
+.venv/bin/python waveform.py [--pause]                      # refresh time per built-in waveform
 ```
 
 ## Measured performance (1 Mbaud)
@@ -124,12 +200,20 @@ cd host && .venv/bin/python -m unittest discover -s tests   # no hardware needed
 | Raw (incompressible) 48 KB frame transfer | 0.55 s |
 | Ping round trip | 3 ms |
 | HTML widget via daemon (render + partial refresh) | 1.5 s device time |
+| XOR delta for a 100-byte change on a full 1bpp frame | 851 bytes sent (16 KB before) |
+| Boot with a saved frame to first STATUS reply | 0.4 s, no refresh |
+| Deep sleep: timer wake to host claiming the device | within one minute (wakes on the minute) |
 
 Partial refresh time is the UC8179 controller busy with its OTP fast-partial
-waveform (GxEPD2 quotes 450 ms; this panel takes ~930 ms). Shortening it means
-custom LUTs, which trade speed for ghosting; not attempted. Full refreshes
-are ~0.35 s slower than with plain GxEPD2 (1.95 s): GxEPD2_4G, needed for
-grey, re-initialises the controller before each one.
+waveform (GxEPD2 quotes 450 ms; this panel takes ~930 ms). `waveform.py`
+measured every built-in waveform at 27 °C: forced 110 (the driver's choice
+for partials) and above take 933 ms, 100 takes 2.2 s and 90 takes 1.6 s; for
+full refreshes 90 (the driver's "fast") takes 2.15 s and the full-range
+waveform (controller sensor, used below 10 °C) 4.4 s. So the defaults are
+already the fastest; going faster needs custom LUTs, which trade speed for
+ghosting and need someone watching the panel. After the panel's high voltage
+has been switched off (`panel_idle_ms`, 3 s), the next partial takes ~150 ms
+longer.
 
 ## Link notes (macOS + CH340C)
 

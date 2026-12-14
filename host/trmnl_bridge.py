@@ -9,9 +9,14 @@ Implements the device side of the TRMNL API as the official firmware does
                       -> {"status": 0, "image_url", "filename", "refresh_rate", "reset_firmware"}
                          status 202: device not registered yet (poll again soon)
 
-A new image is fetched only when "filename" changes. Any button press
-triggers an immediate /api/display call, which advances the server playlist,
-as a button press does on TRMNL hardware.
+A new image is fetched only when "filename" changes. A button press (short,
+long or double; not hold/repeat) triggers an immediate /api/display call, which
+advances the server playlist, as a button press does on TRMNL hardware.
+
+With firmware 0.5+ the bridge also gives the device the server URL and API
+key, so the device can poll the server over Wi-Fi by itself while the host is
+away (its offline "wifi" mode; Wi-Fi credentials are set separately with
+`reterminal.py wifi`). Both use the same identity, never at the same time.
 """
 from __future__ import annotations
 
@@ -23,6 +28,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import zlib
 from pathlib import Path
 
 from PIL import Image
@@ -38,12 +44,14 @@ MODEL = "reterminal_e1001"
 MODEL_ID = "seeed_e1001"
 STATE_FILE = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "reterminal-usb" / "trmnl.json"
 FAST_POLL_S = 30        # not registered / server error
+TRIGGER_KINDS = ("short", "long", "double")  # button kinds that fetch the next screen
 MIN_REFRESH_S = 30
 MAX_REFRESH_S = 24 * 3600
 
 
 class TrmnlBridge(threading.Thread):
-    def __init__(self, base_url: str, worker, state_file: Path = STATE_FILE, http_timeout: float = 30):
+    def __init__(self, base_url: str, worker, state_file: Path = STATE_FILE, http_timeout: float = 30,
+                 provision_device: bool = True):
         super().__init__(daemon=True, name="trmnl")
         self.base = base_url.rstrip("/")
         self.worker = worker
@@ -54,6 +62,8 @@ class TrmnlBridge(threading.Thread):
         self.refresh_rate = 900  # last rate the server gave; sent back as Refresh-Rate
         self.wake = threading.Event()
         self.stop = threading.Event()
+        self.provision_device = provision_device
+        self._provisioned = None  # (connection, url, key) last given to the device
 
     # -- persistence (api_key per server) --
     def _load_state(self) -> dict:
@@ -150,10 +160,32 @@ class TrmnlBridge(threading.Thread):
         result = self.worker.draw(img, rt.MODE_AUTO, dither=resized, grey=rt.has_grey(img))
         log.info("drew %s (%s)", image_url.rsplit("/", 1)[-1], result)
 
+    def provision(self):
+        """Give the device our server and key for its Wi-Fi fallback, once per connection."""
+        if not (self.provision_device and self.api_key and self.worker.supports_v4()):
+            return
+        marker = (self.worker.connections, self.base, self.api_key)
+        if marker == self._provisioned:
+            return
+        if not self.base.startswith("http://"):
+            log.warning("device Wi-Fi fallback needs an http:// server URL; not provisioning %s", self.base)
+            self._provisioned = marker
+            return
+        want_crc = f"{zlib.crc32(self.api_key.encode()):08x}"
+
+        def job(d):
+            cur = d.settings()
+            if cur.get("trmnl_url") != self.base or cur.get("trmnl_key_crc") != want_crc:
+                d.settings({"trmnl_url": self.base, "trmnl_key": self.api_key})
+                log.info("gave the device %s for its Wi-Fi fallback", self.base)
+
+        self.worker.submit(job)
+        self._provisioned = marker
+
     def _on_button(self, q):
         while not self.stop.is_set():
             ev = q.get()
-            if ev.get("type") == "button":
+            if ev.get("type") == "button" and ev.get("kind", "short") in TRIGGER_KINDS:
                 self.wake.set()
 
     def run(self):
@@ -168,6 +200,7 @@ class TrmnlBridge(threading.Thread):
                 else:
                     # Backoff waits never feed back into the reported refresh rate.
                     wait = self.poll(self.refresh_rate) if self.api_key else 1
+                    self.provision()
             except Exception as e:  # noqa: BLE001 - keep polling through server/network errors
                 log.warning("trmnl poll error: %s", e)
             self.wake.wait(wait)

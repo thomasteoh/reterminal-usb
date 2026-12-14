@@ -11,12 +11,16 @@ Holds the serial port open and serves a small local HTTP API:
     POST /screen           body = image bytes; query: mode, dither, x, y, w, h
     POST /text             {"text": "...", "size": 64, "mode": "auto"}
     POST /html             {"html": "..."} or {"url": "..."}; optional "wait_ms", "mode"
-    POST /led              {"on": true}
-    POST /buzz             {"hz": 2700, "ms": 100}
+    GET  /metrics          Prometheus text format (cached status, draw counters)
+    GET  /settings         device settings (firmware 0.5+)
+    POST /settings         merge settings; Wi-Fi/TRMNL keys only from this machine
+    POST /led              {"on": true} or {"on": true, "on_ms": 200, "off_ms": 800, "count": 0}
+    POST /buzz             {"hz": 2700, "ms": 100}, {"melody": "chime"} or {"notes": [[hz, ms], ...]}
     POST /refresh          {"mode": "full"}
     POST /clear
 
-    daemon.py [--port 8787] [--bind 127.0.0.1] [--trmnl http://server:4567]
+    daemon.py [--port 8787] [--bind 127.0.0.1] [--trmnl http://server:4567 | --pages pages.json]
+              [--mqtt mqtt://[user@]host[:port]]
 """
 from __future__ import annotations
 
@@ -36,7 +40,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse, urlsplit
 
 import serial
-from PIL import Image
+from PIL import Image, ImageChops
 
 import reterminal as rt
 
@@ -44,6 +48,7 @@ log = logging.getLogger("reterminal")
 
 MODES = {"auto": rt.MODE_AUTO, "full": rt.MODE_FULL, "partial": rt.MODE_PARTIAL, "none": rt.MODE_NONE}
 HEARTBEAT_S = 15
+STATUS_EVERY_S = 60
 OFFLINE_AFTER_S = 60
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state")) / "reterminal-usb"
 
@@ -72,7 +77,15 @@ class DeviceWorker(threading.Thread):
         self._lock = threading.Lock()
         self._subscribers: list[queue.Queue] = []
         self._last_io = 0.0
+        self._last_status = 0.0
         self._offset = 0
+        # Does the device framebuffer hold our composite? Only then may we skip
+        # unchanged draws or send XOR deltas. False until a restore or a CRC check.
+        self.fb_trusted = False
+        self.device_grey: bool | None = None  # device in grey mode (None = unknown)
+        self.status_cache: dict = {}          # last STATUS, for /metrics and MQTT
+        self.connections = 0                  # bumps on every (re)connect
+        self.stats = {"draws": 0, "skipped": 0, "xor": 0, "stale": 0, "bytes_sent": 0}
 
     # -- public API (any thread) --
     def submit(self, fn, timeout: float = 60):
@@ -106,11 +119,18 @@ class DeviceWorker(threading.Thread):
     def supports_grey(self) -> bool:
         return int((self.info or {}).get("proto", 0)) >= rt.GREY_PROTO
 
+    def supports_v4(self) -> bool:
+        return int((self.info or {}).get("proto", 0)) >= rt.V4_PROTO
+
     def draw(self, img: Image.Image, mode=rt.MODE_AUTO, dither=True, x=0, y=0, w=rt.W, h=rt.H,
              grey=False) -> dict:
         """Render on this thread's caller, send on the device thread. grey:
         4-level full-screen draw (falls back to dithered 1bpp on a region or
-        on firmware without grey support)."""
+        on firmware without grey support).
+
+        With a trusted device framebuffer, an unchanged screen is skipped, a
+        1bpp draw is cut down to the bounding box of what changed, and the data
+        goes as an XOR delta (protocol 4). A stale reply falls back to a plain draw."""
         if img.size != (w, h):
             img = rt.fit_image(img, (w, h))
         if grey and (x, y, w, h) == (0, 0, rt.W, rt.H) and self.supports_grey():
@@ -118,26 +138,101 @@ class DeviceWorker(threading.Thread):
             data = rt.to_grey2(q, dither=False)
 
             def grey_job(d: rt.Device):
-                result = d.draw_grey(data, mode)
+                with self._lock:
+                    old = self.composite
+                    same = self.has_content and old.tobytes() == q.tobytes()
+                trusted = self.fb_trusted and self.device_grey
+                if trusted and same and mode in (rt.MODE_AUTO, rt.MODE_NONE):
+                    return self._skipped()
+                result = None
+                if trusted and self.supports_v4():
+                    delta = bytes(a ^ b for a, b in zip(rt.to_grey2(old, dither=False), data))
+                    if self._xor_pays(delta, data):
+                        result = self._try_xor(lambda: d.draw_bits(delta, mode=mode, _flags=rt.FLAG_GREY2,
+                                                                   xor_crc=zlib.crc32(data)))
+                if result is None:
+                    result = d.draw_grey(data, mode)
                 with self._lock:
                     self.composite = q
                     self.has_content = True
+                self.fb_trusted, self.device_grey = True, True
+                self._count(result)
                 self._save_composite()
                 return result
 
             return self.submit(grey_job, timeout=60)
-        bits = rt.to_bits(img, dither or grey)
+        # What the panel will show, as composite levels (0 or 255).
+        region_img = img.convert("L").convert(
+            "1", dither=Image.Dither.FLOYDSTEINBERG if (dither or grey) else Image.Dither.NONE).convert("L")
 
         def job(d: rt.Device):
-            result = d.draw_bits(bits, x, y, w, h, mode)
-            region = Image.frombytes("1", (w, h), bytes(b ^ 0xFF for b in bits))
             with self._lock:
-                self.composite.paste(region.convert("L"), (x, y))
+                old_region = self.composite.crop((x, y, x + w, y + h))
+                composite = self.composite.copy()
+            rx, ry, rw, rh = x, y, w, h
+            trusted = self.fb_trusted and self.device_grey is False
+            xor_crc = None
+            if trusted:
+                box = ImageChops.difference(old_region, region_img).getbbox()
+                if box is None and mode in (rt.MODE_AUTO, rt.MODE_NONE):
+                    return self._skipped()
+                if box is not None and mode in (rt.MODE_AUTO, rt.MODE_PARTIAL, rt.MODE_NONE):
+                    left = box[0] - box[0] % 8  # x stays a multiple of 8
+                    rx, ry, rw, rh = x + left, y + box[1], box[2] - left, box[3] - box[1]
+            sub_img = region_img.crop((rx - x, ry - y, rx - x + rw, ry - y + rh))
+            bits = rt.to_bits(sub_img, dither=False)
+            composite.paste(region_img, (x, y))
+            full_screen = (rx, ry, rw, rh) == (0, 0, rt.W, rt.H)
+            result = None
+            if trusted and self.supports_v4():
+                old_bits = rt.to_bits(old_region.crop((rx - x, ry - y, rx - x + rw, ry - y + rh)), dither=False)
+                delta = bytes(a ^ b for a, b in zip(old_bits, bits))
+                if self._xor_pays(delta, bits):
+                    xor_crc = zlib.crc32(rt.to_bits(composite, dither=False))
+                    result = self._try_xor(lambda: d.draw_bits(delta, rx, ry, rw, rh, mode, xor_crc=xor_crc))
+            if result is None:
+                result = d.draw_bits(bits, rx, ry, rw, rh, mode)
+            if (rx, ry, rw, rh) != (x, y, w, h):
+                result["region"] = [rx, ry, rw, rh]
+            with self._lock:
+                self.composite.paste(region_img, (x, y))
                 self.has_content = True
+            if full_screen:  # a whole 1bpp screen ends grey mode and defines the buffer
+                self.device_grey, self.fb_trusted = False, True
+            self._count(result)
             self._save_composite()
             return result
 
         return self.submit(job, timeout=60)
+
+    @staticmethod
+    def _xor_pays(delta: bytes, plain: bytes) -> bool:
+        """An XOR delta of two unrelated pictures compresses worse than the
+        picture itself; send it only when it is smaller (PackBits, ~8 ms per 96 KB)."""
+        return len(rt.packbits(delta)) < len(rt.packbits(plain))
+
+    def _try_xor(self, send):
+        """Send an XOR draw; None if the device refused it as stale (then send plain)."""
+        try:
+            result = send()
+            self.stats["xor"] += 1
+            result["xor"] = True
+            return result
+        except rt.DeviceError as e:
+            if e.code != rt.ST_STALE:
+                raise
+            log.info("device framebuffer differs from ours; sending a plain draw")
+            self.stats["stale"] += 1
+            self.fb_trusted = False
+            return None
+
+    def _skipped(self) -> dict:
+        self.stats["skipped"] += 1
+        return {"skipped": True, "reason": "unchanged"}
+
+    def _count(self, result: dict):
+        self.stats["draws"] += 1
+        self.stats["bytes_sent"] += result.get("bytes_sent", 0)
 
     def _load_composite(self):
         """Restore the last screen across daemon restarts."""
@@ -187,9 +282,9 @@ class DeviceWorker(threading.Thread):
             grey = rt.to_grey2(self.composite, dither=False) \
                 if self.supports_grey() and rt.has_grey(self.composite) else None
         try:
-            if d.fb_crc() != zlib.crc32(bits):
-                return False
-            return grey is None or d.fb_crc(grey=True) == zlib.crc32(grey)
+            ok = d.fb_crc() == zlib.crc32(bits) and (grey is None or d.fb_crc(grey=True) == zlib.crc32(grey))
+            self.fb_trusted = ok
+            return ok
         except rt.DeviceError as e:
             if e.code == rt.ST_UNKNOWN:
                 return None
@@ -225,17 +320,23 @@ class DeviceWorker(threading.Thread):
         try:
             self.info = d.info()
         except rt.DeviceError:
-            # Board was mid-boot (e.g. just plugged in). request() may already
-            # have consumed its HELLO; otherwise wait for it once.
-            if d.hello:
-                self.info = d.hello
-            else:
-                f = d.read_frame(8)
-                if not f or f.type != rt.T_HELLO:
-                    d.close()
-                    raise
-                self.info = json.loads(f.text)
+            # No answer: mid-boot (request() may have consumed its HELLO), or in
+            # deep sleep (firmware 0.5 offline mode). A reset pulse wakes it.
+            hello = d.hello or d.reset_board()
+            if not hello:
+                d.close()
+                raise
+            log.info("woke the device with a reset")
+            self.info = hello
+        d.on_event = self._on_button_frame
         self.dev = d
+        self.connections += 1
+        self.fb_trusted = False
+        try:
+            self.status_cache = d.status()
+            self.device_grey = bool(self.status_cache.get("grey_active"))
+        except rt.DeviceError:
+            self.device_grey = None
         self._configure()
         self.connected.set()
         self.last_error = ""
@@ -263,10 +364,18 @@ class DeviceWorker(threading.Thread):
             if not self.has_content and not clear_banner:
                 return
             img = self.composite.copy()
+        # Firmware 0.5 keeps the last frame across reboots: if the device
+        # already holds our screen, a redraw would only flash the panel.
+        if not clear_banner and self.in_sync(self.dev):
+            log.info("device already shows our screen; no restore needed")
+            return
         if self.supports_grey() and rt.has_grey(img):
             self.dev.draw_grey(rt.to_grey2(img, dither=False), mode=rt.MODE_FULL)
+            self.device_grey = True
         else:
             self.dev.draw_bits(rt.to_bits(img, dither=False), mode=rt.MODE_FULL)
+            self.device_grey = False
+        self.fb_trusted = True
         log.info("restored screen")
 
     def _disconnected(self, why: str):
@@ -318,25 +427,38 @@ class DeviceWorker(threading.Thread):
                 elif time.monotonic() - self._last_io > HEARTBEAT_S:
                     if self._utc_offset_min() != self._offset:  # DST change
                         self._configure()
+                    elif time.monotonic() - self._last_status > STATUS_EVERY_S:
+                        self.refresh_status(d)
                     else:
                         d.ping()
                     self._last_io = time.monotonic()
             while d.events:
                 self._handle_unsolicited(d.events.popleft())
 
+    def refresh_status(self, d: rt.Device) -> dict:
+        """STATUS from the device; also kept for /metrics and MQTT. Device thread only."""
+        self.status_cache = d.status()
+        self._last_status = time.monotonic()
+        self.publish({"type": "status", "status": self.status_cache})
+        return self.status_cache
+
+    def _on_button_frame(self, f: rt.Frame):
+        """Called by Device as soon as a button frame arrives, even mid-request."""
+        self._handle_unsolicited(f)
+
     def _handle_unsolicited(self, f: rt.Frame):
         if f.type == rt.T_EVENT_BUTTON:
             if len(f.payload) < 4:
                 log.warning("ignoring short button frame: %r", f.payload)
                 return
-            key, kind, ms = struct.unpack("<BBH", f.payload[:4])
-            self.publish({"type": "button", "key": rt.KEY_NAMES.get(key, key), "long": bool(kind), "ms": ms})
+            self.publish({"type": "button", **rt.decode_button(f.payload)})
         elif f.type == rt.T_HELLO:
             self._handle_reboot(json.loads(f.text))
         elif f.type == rt.T_LOG:
             log.warning("device: %s", f.text)
         elif f.type == rt.T_ONLINE:
-            log.info("device was showing the offline banner; restoring")
+            log.info("device was showing its own screen (offline mode or boot); restoring")
+            self.fb_trusted = False
             self._last_io = time.monotonic()
             self._restore(clear_banner=True)
 
@@ -407,6 +529,39 @@ p.textContent=e.data+'\\n'+p.textContent;document.getElementById('s').src='/scre
 
 
 LOOPBACK_NAMES = frozenset({"localhost", "127.0.0.1", "::1"})
+# Settings that redirect the device's network traffic: not settable over the LAN.
+SECRET_SETTINGS = frozenset({"wifi_ssid", "wifi_pass", "trmnl_url", "trmnl_key", "factory_reset"})
+
+
+def render_metrics(worker: "DeviceWorker") -> str:
+    """Prometheus exposition from the cached status (no serial traffic per scrape)."""
+    s = worker.status_cache if worker.connected.is_set() else {}
+    lines = []
+
+    def metric(name, value, help_, kind="gauge"):
+        if value is None or isinstance(value, str):
+            return
+        lines.append(f"# HELP reterminal_{name} {help_}")
+        lines.append(f"# TYPE reterminal_{name} {kind}")
+        lines.append(f"reterminal_{name} {float(value):g}")
+
+    metric("connected", worker.connected.is_set(), "1 if the daemon talks to the device")
+    metric("temperature_celsius", s.get("temp_c"), "SHT40 temperature, offset applied")
+    metric("humidity_percent", s.get("humidity"), "SHT40 relative humidity")
+    metric("battery_volts", s["battery_mv"] / 1000 if "battery_mv" in s else None, "battery voltage")
+    metric("battery_percent", s.get("battery_pct"), "battery charge estimate")
+    metric("usb_power", s.get("usb_power"), "1 if USB power is present")
+    metric("uptime_seconds", s["uptime_ms"] / 1000 if "uptime_ms" in s else None, "device uptime")
+    metric("frames_drawn", s.get("frames_drawn"), "draws since device boot", "counter")
+    metric("crc_errors", s.get("crc_errors"), "frames with a bad CRC since boot", "counter")
+    metric("ghost_max", s.get("ghost_max"), "most partial refreshes in one screen cell since the last full")
+    metric("free_heap_bytes", s.get("free_heap"), "device free internal heap")
+    metric("offline", s.get("offline"), "1 while the device runs its offline mode")
+    for key, help_ in (("draws", "draws sent by the daemon"), ("skipped", "draws skipped as unchanged"),
+                       ("xor", "draws sent as XOR deltas"), ("stale", "XOR draws refused as stale"),
+                       ("bytes_sent", "pixel bytes sent")):
+        metric(f"daemon_{key}_total", worker.stats[key], help_, "counter")
+    return "\n".join(lines) + "\n"
 
 
 def _hostname(value: str | None) -> str | None:
@@ -464,8 +619,10 @@ def make_handler(worker: DeviceWorker, renderer: HtmlRenderer, max_body: int = 2
                 self._json(200, fn())
             except NotConnected as e:
                 self._json(503, {"error": "device not connected", "detail": str(e)})
-            except (ValueError, KeyError, json.JSONDecodeError, Image.UnidentifiedImageError) as e:
+            except (ValueError, KeyError, TypeError, json.JSONDecodeError, Image.UnidentifiedImageError) as e:
                 self._json(400, {"error": str(e)})
+            except PermissionError as e:
+                self._json(403, {"error": str(e)})
             except rt.DeviceError as e:
                 self._json(502, {"error": str(e)})
             except TimeoutError:
@@ -473,6 +630,9 @@ def make_handler(worker: DeviceWorker, renderer: HtmlRenderer, max_body: int = 2
             except Exception as e:  # noqa: BLE001
                 log.exception("request failed")
                 self._json(500, {"error": f"{type(e).__name__}: {e}"})
+
+        def _from_loopback(self) -> bool:
+            return self.client_address[0] in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
 
         # -- routes --
         def _forbidden(self) -> bool:
@@ -501,11 +661,16 @@ def make_handler(worker: DeviceWorker, renderer: HtmlRenderer, max_body: int = 2
                 def status():
                     out = {"connected": worker.connected.is_set(), "last_error": worker.last_error}
                     if worker.connected.is_set():
-                        out["device"], out["in_sync"] = worker.submit(lambda d: (d.status(), worker.in_sync(d)))
+                        out["device"], out["in_sync"] = worker.submit(lambda d: (worker.refresh_status(d), worker.in_sync(d)))
+                        out["draw_stats"] = dict(worker.stats)
                     return out
                 self._run(status)
             elif path == "/info":
                 self._run(lambda: worker.submit(lambda d: d.info()))
+            elif path == "/settings":
+                self._run(lambda: worker.submit(lambda d: d.settings()))
+            elif path == "/metrics":
+                self._send(200, render_metrics(worker).encode(), "text/plain; version=0.0.4")
             elif path == "/events":
                 self._events()
             else:
@@ -547,16 +712,37 @@ def make_handler(worker: DeviceWorker, renderer: HtmlRenderer, max_body: int = 2
                 self._run(html)
             elif path == "/led":
                 def led():
-                    on = bool(self._jbody().get("on", True))
-                    worker.submit(lambda d: d.led(on))
+                    b = self._jbody()
+                    on = bool(b.get("on", True))
+                    on_ms, off_ms, count = int(b.get("on_ms", 0)), int(b.get("off_ms", 0)), int(b.get("count", 0))
+                    if not all(0 <= v <= 65535 for v in (on_ms, off_ms, count)):
+                        raise ValueError("on_ms, off_ms and count must be 0..65535")
+                    worker.submit(lambda d: d.led(on, on_ms, off_ms, count))
                     return {"ok": True}
                 self._run(led)
             elif path == "/buzz":
                 def buzz():
                     b = self._jbody()
-                    worker.submit(lambda d: d.buzz(int(b.get("hz", 2700)), int(b.get("ms", 100))))
+                    if "melody" in b or "notes" in b:
+                        notes = rt.parse_notes(str(b["melody"])) if "melody" in b else \
+                            [(int(hz), int(ms)) for hz, ms in b["notes"]]
+                        if not all(0 <= hz <= 20000 and 0 <= ms <= 5000 for hz, ms in notes):
+                            raise ValueError("notes are [hz 0..20000, ms 0..5000]")
+                        worker.submit(lambda d: d.melody(notes))
+                    else:
+                        worker.submit(lambda d: d.buzz(int(b.get("hz", 2700)), int(b.get("ms", 100))))
                     return {"ok": True}
                 self._run(buzz)
+            elif path == "/settings":
+                def settings():
+                    b = self._jbody()
+                    if not isinstance(b, dict) or not b:
+                        raise ValueError("POST a JSON object of settings")
+                    if SECRET_SETTINGS & b.keys() and not self._from_loopback():
+                        raise PermissionError(f"{', '.join(sorted(SECRET_SETTINGS & b.keys()))} "
+                                              "can only be set from this machine")
+                    return worker.submit(lambda d: d.settings(b))
+                self._run(settings)
             elif path == "/refresh":
                 def refresh():
                     mode = self._mode(self._jbody().get("mode", "full"))
@@ -568,6 +754,7 @@ def make_handler(worker: DeviceWorker, renderer: HtmlRenderer, max_body: int = 2
                     def job(d):
                         d.clear()
                         worker.clear_composite()  # same job: no draw can slip in between
+                        worker.device_grey, worker.fb_trusted = False, True
                     worker.submit(job)
                     return {"ok": True}
                 self._run(clear)
@@ -608,8 +795,15 @@ def main(argv=None):
     ap.add_argument("--allow-host", action="append", default=[], metavar="NAME",
                     help="extra hostname accepted in Host/Origin (e.g. this Mac's LAN name)")
     ap.add_argument("--trmnl", metavar="URL", help="act as a TRMNL device for this BYOS server")
+    ap.add_argument("--no-device-trmnl", action="store_true",
+                    help="do not give the device the TRMNL server and key for its Wi-Fi fallback")
+    ap.add_argument("--pages", metavar="FILE", help="rotate through the pages in this JSON file")
+    ap.add_argument("--mqtt", metavar="URL", help="publish to MQTT with Home Assistant discovery: "
+                    "mqtt://[user@]host[:port]; password from RETERMINAL_MQTT_PASSWORD")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args(argv)
+    if args.trmnl and args.pages:
+        ap.error("--trmnl and --pages both drive the screen; pick one")
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     for noisy in ("PIL", "asyncio"):
@@ -621,7 +815,13 @@ def main(argv=None):
     renderer.start()
     if args.trmnl:
         from trmnl_bridge import TrmnlBridge
-        TrmnlBridge(args.trmnl, worker).start()
+        TrmnlBridge(args.trmnl, worker, provision_device=not args.no_device_trmnl).start()
+    if args.pages:
+        from pages import PageRotator
+        PageRotator(args.pages, worker, renderer).start()
+    if args.mqtt:
+        from mqtt_bridge import MqttBridge
+        MqttBridge(args.mqtt, worker, renderer).start()
 
     loopback = args.bind in LOOPBACK_NAMES
     allowed = LOOPBACK_NAMES | set(args.allow_host) if (loopback or args.allow_host) else None

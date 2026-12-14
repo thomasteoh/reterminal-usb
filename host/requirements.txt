@@ -1,4 +1,6 @@
 pyserial>=3.5
 pillow>=10
-# optional, for POST /html widgets:
+# optional, for POST /html widgets and URL pages:
 playwright>=1.40
+# optional, for --mqtt:
+paho-mqtt>=2.0

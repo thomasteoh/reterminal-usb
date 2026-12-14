@@ -42,6 +42,7 @@ struct OfflineState {
 };
 RTC_DATA_ATTR static OfflineState ost;
 static uint32_t nextStepMs = 0;  // awake mode: when to step next (0 = on buttons only)
+static uint32_t ignoreButtonsUntil = 0;  // the press that woke us is also seen by the button task
 
 void deviceDrew();  // main.cpp: our own content is on the panel
 
@@ -520,7 +521,7 @@ void offlineExit() {
 void offlineService() {
   ButtonEvent e;
   while (buttonPoll(e))
-    if (offlineActive() && (e.kind == BTN_SHORT || e.kind == BTN_LONG || e.kind == BTN_DOUBLE)) onButton(e.key);
+    if ((int32_t)(millis() - ignoreButtonsUntil) >= 0 && offlineActive() && (e.kind == BTN_SHORT || e.kind == BTN_LONG || e.kind == BTN_DOUBLE)) onButton(e.key);
   if (offlineActive() && nextStepMs && (int32_t)(millis() - nextStepMs) >= 0) step();
 }
 
@@ -542,6 +543,7 @@ bool offlineWakeCycle() {
   }
   if (cause == ESP_SLEEP_WAKEUP_EXT1) {
     uint64_t m = esp_sleep_get_ext1_wakeup_status();
+    ignoreButtonsUntil = millis() + 1500;
     onButton(m & (1ULL << PIN_KEY_LEFT) ? KEY_LEFT : m & (1ULL << PIN_KEY_MIDDLE) ? KEY_MIDDLE : KEY_GREEN);
   } else {
     step();
