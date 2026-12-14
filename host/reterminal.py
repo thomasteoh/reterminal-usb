@@ -8,10 +8,15 @@ Library:
         print(d.status())
 
 CLI:
-    reterminal.py info | status | ping
-    reterminal.py draw IMAGE [--full|--partial] [--no-dither]
+    reterminal.py info | status | ping | reset
+    reterminal.py draw IMAGE [--full|--partial] [--no-dither] [--grey]
     reterminal.py text "Hello" [--size 64]
-    reterminal.py test | clear | led on|off | buzz [HZ] [MS] | settime | events
+    reterminal.py test | clear | settime | events
+    reterminal.py led on|off|blink [--on-ms N --off-ms N --count N]
+    reterminal.py buzz [HZ] [MS] | melody NAME|"HZ:MS,HZ:MS,..."
+    reterminal.py settings [KEY=VALUE ...]
+    reterminal.py wifi                      (prompts; goes through the daemon if it runs)
+    reterminal.py slides SRC_DIR DEST_DIR   (convert pictures for the SD card's /slides)
 """
 from __future__ import annotations
 
@@ -32,20 +37,54 @@ W, H = 800, 480
 
 T_PING, T_INFO, T_STATUS, T_FB_CRC = 0x01, 0x02, 0x03, 0x04
 T_DRAW, T_REFRESH, T_CLEAR = 0x10, 0x11, 0x12
-T_LED, T_BUZZ, T_SET_TIME, T_CONFIG = 0x20, 0x21, 0x22, 0x23
-T_ACK, T_INFO_R, T_STATUS_R, T_HELLO, T_ONLINE = 0x80, 0x82, 0x83, 0x84, 0x85
+T_LED, T_BUZZ, T_SET_TIME, T_CONFIG, T_SETTINGS = 0x20, 0x21, 0x22, 0x23, 0x24
+T_ACK, T_INFO_R, T_STATUS_R, T_HELLO, T_ONLINE, T_SETTINGS_R = 0x80, 0x82, 0x83, 0x84, 0x85, 0x86
 T_EVENT_BUTTON, T_LOG = 0x90, 0x91
 
 MODE_AUTO, MODE_FULL, MODE_PARTIAL, MODE_NONE = 0, 1, 2, 3
 REFRESH_GREY = 4  # reported in DRAW/REFRESH ACKs when a grey screen was refreshed
-FLAG_PACKBITS, FLAG_GREY2 = 0x01, 0x02
+FLAG_PACKBITS, FLAG_GREY2, FLAG_XOR = 0x01, 0x02, 0x04
 GREY_PROTO = 3  # first protocol version with 4-level grey
+V4_PROTO = 4    # XOR draws, gestures, melodies, LED patterns, SETTINGS
 STATUS_NAMES = {0: "ok", 1: "bad crc", 2: "bad length", 3: "unknown command",
-                4: "bad args", 5: "decode error", 6: "no memory"}
+                4: "bad args", 5: "decode error", 6: "no memory", 7: "stale"}
 KEY_NAMES = {0: "green", 1: "middle", 2: "left"}
+KIND_NAMES = {0: "short", 1: "long", 2: "double", 3: "hold", 4: "repeat", 5: "combo"}
+KIND_COMBO = 5
+
+ST_UNKNOWN, ST_STALE = 3, 7
+
+# A few tunes for melody(); notes are (hz, ms), hz 0 = rest.
+MELODIES = {
+    "chime": [(1319, 120), (1568, 120), (2093, 220)],
+    "alert": [(2700, 150), (0, 80), (2700, 150), (0, 80), (2700, 150)],
+    "error": [(880, 200), (0, 60), (622, 350)],
+    "success": [(1047, 90), (1319, 90), (1568, 90), (2093, 250)],
+}
 
 
-ST_UNKNOWN = 3
+def decode_button(payload: bytes) -> dict:
+    """BUTTON frame payload -> {"key", "kind", "long", "ms"} (+ "keys" for combos).
+    Firmware before protocol 4 only sends kinds 0 (short) and 1 (long)."""
+    key, kind, ms = struct.unpack("<BBH", payload[:4])
+    ev = {"kind": KIND_NAMES.get(kind, kind), "long": kind == 1, "ms": ms}
+    if kind == KIND_COMBO:
+        keys = [name for bit, name in KEY_NAMES.items() if key & (1 << bit)]
+        ev["key"], ev["keys"] = "+".join(keys), keys
+    else:
+        ev["key"] = KEY_NAMES.get(key, key)
+    return ev
+
+
+def parse_notes(spec: str) -> list[tuple[int, int]]:
+    """A melody name, or "HZ:MS,HZ:MS,..."."""
+    if spec in MELODIES:
+        return MELODIES[spec]
+    notes = []
+    for part in spec.split(","):
+        hz, ms = part.split(":")
+        notes.append((int(hz), int(ms)))
+    return notes
 
 
 class DeviceError(Exception):
@@ -152,6 +191,9 @@ class Device:
         self.seq = 0
         self.events: deque[Frame] = deque()
         self.hello: dict | None = None
+        # Called with button frames as soon as they arrive, also while a request
+        # waits for its reply (a draw can take seconds). Others queue in events.
+        self.on_event = None
         self._buf = bytearray()
         self.ser = serial.Serial()
         self.ser.port = self.port
@@ -247,7 +289,10 @@ class Device:
                     code = frame.payload[0]
                     raise DeviceError(f"device error: {STATUS_NAMES.get(code, code)} {frame.payload[1:].decode(errors='replace')}", code)
                 return frame
-            self.events.append(frame)
+            if frame.type == T_EVENT_BUTTON and self.on_event:
+                self.on_event(frame)
+            else:
+                self.events.append(frame)
 
     # -- commands --
     def ping(self) -> float:
@@ -276,13 +321,19 @@ class Device:
         (grey) refresh unless mode is MODE_NONE. Needs protocol 3+."""
         return self.draw_bits(data, mode=mode, compress=compress, _flags=FLAG_GREY2)
 
-    def draw_bits(self, bits: bytes, x=0, y=0, w=W, h=H, mode=MODE_AUTO, compress=True, _flags=0) -> dict:
+    def draw_bits(self, bits: bytes, x=0, y=0, w=W, h=H, mode=MODE_AUTO, compress=True, _flags=0,
+                  xor_crc: int | None = None) -> dict:
+        """xor_crc: bits is an XOR delta against the device's current buffer,
+        and xor_crc the CRC32 of the whole buffer after applying it (protocol 4).
+        The device refuses with ST_STALE if its buffer was not what we think."""
         data, flags = bits, _flags
         if compress:
             packed = packbits(bits)
             if len(packed) < len(bits):
                 data, flags = packed, _flags | FLAG_PACKBITS
-        head = struct.pack("<HHHHBB", x, y, w, h, mode, flags)
+        head = struct.pack("<HHHHBB", x, y, w, h, mode, flags | (FLAG_XOR if xor_crc is not None else 0))
+        if xor_crc is not None:
+            head += struct.pack("<I", xor_crc)
         reply = self.request(T_DRAW, head + data, timeout=30)
         result = json.loads(reply.payload[1:] or b"{}")
         result["bytes_sent"] = len(data)
@@ -301,11 +352,47 @@ class Device:
     def clear(self):
         self.request(T_CLEAR, timeout=30)
 
-    def led(self, on: bool):
-        self.request(T_LED, bytes([1 if on else 0]))
+    def led(self, on: bool, on_ms: int = 0, off_ms: int = 0, count: int = 0):
+        """on_ms > 0: blink (protocol 4), count times or forever (0)."""
+        payload = bytes([1 if on else 0])
+        if on and on_ms:
+            payload += struct.pack("<HHH", on_ms, off_ms or on_ms, count)
+        self.request(T_LED, payload)
 
     def buzz(self, hz=2700, ms=100):
         self.request(T_BUZZ, struct.pack("<HH", hz, ms))
+
+    def melody(self, notes):
+        """notes: [(hz, ms), ...], up to 64, hz 0 = rest (protocol 4)."""
+        notes = list(notes)
+        if not 1 <= len(notes) <= 64:
+            raise ValueError("a melody has 1 to 64 notes")
+        self.request(T_BUZZ, b"".join(struct.pack("<HH", hz, ms) for hz, ms in notes))
+
+    def settings(self, changes: dict | None = None) -> dict:
+        """Read the persisted settings, or merge changes and read back (protocol 4)."""
+        payload = json.dumps(changes).encode() if changes else b""
+        return json.loads(self.request(T_SETTINGS, payload).text)
+
+    def reset_board(self, wait_hello: float = 6) -> dict | None:
+        """Reset the ESP32 through the auto-reset circuit (EN low while IO0
+        stays high), e.g. to wake it from deep sleep. Returns the HELLO info."""
+        s = self.ser
+        s.dtr, s.rts = False, True     # EN low
+        time.sleep(0.1)
+        s.rts = False                  # EN high, IO0 high: normal boot
+        time.sleep(0.05)
+        s.dtr, s.rts = True, True      # back to the resting state (both asserted)
+        deadline = time.monotonic() + wait_hello
+        while time.monotonic() < deadline:
+            f = self.read_frame(max(deadline - time.monotonic(), 0))
+            if f is None:
+                break
+            if f.type == T_HELLO:
+                self.hello = json.loads(f.text)
+                return self.hello
+            self.events.append(f)
+        return None
 
     def set_time(self, epoch: int | None = None):
         self.request(T_SET_TIME, struct.pack("<I", int(epoch or time.time())))
@@ -361,23 +448,98 @@ def test_pattern() -> Image.Image:
     return img
 
 
+def parse_setting(item: str) -> tuple[str, object]:
+    """KEY=VALUE from the command line; VALUE is JSON if it parses, else a string."""
+    key, sep, raw = item.partition("=")
+    if not sep or not key:
+        raise ValueError(f"expected KEY=VALUE, got {item!r}")
+    try:
+        return key, json.loads(raw)
+    except ValueError:
+        return key, raw
+
+
+def daemon_request(method: str, path: str, body: dict | None = None,
+                   base: str = "http://127.0.0.1:8787") -> dict | None:
+    """Call the local daemon if it runs (it holds the serial port). None if it does not."""
+    import urllib.error
+    import urllib.request
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(base + path, data=data, method=method,
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        raise DeviceError(f"daemon: {e.code} {e.read().decode(errors='replace')}")
+    except (urllib.error.URLError, ConnectionError, TimeoutError):
+        return None
+
+
+def export_slides(src: str, dest: str, grey: bool = True) -> list[str]:
+    """Fit every picture in src to 800x480 and write PNGs the device decodes
+    quickly (1-bit, or 2-bit grey). Copy dest to the card as /slides."""
+    import pathlib
+    out_dir = pathlib.Path(dest)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    written = []
+    for i, path in enumerate(sorted(pathlib.Path(src).iterdir())):
+        try:
+            img = fit_image(Image.open(path))
+        except (OSError, Image.UnidentifiedImageError):
+            continue
+        out = out_dir / f"{i:03d}-{path.stem}.png"
+        if grey and has_grey(img):
+            q = quantize_grey(img)
+            q.convert("P", palette=Image.Palette.ADAPTIVE, colors=4).save(out, optimize=True, bits=2)
+        else:
+            img.convert("L").convert("1").save(out, optimize=True)
+        written.append(str(out))
+    return written
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--port")
     ap.add_argument("--baud", type=int, default=1000000)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("info"); sub.add_parser("status"); sub.add_parser("ping")
-    sub.add_parser("test"); sub.add_parser("clear"); sub.add_parser("settime"); sub.add_parser("events")
+    for name in ("info", "status", "ping", "test", "clear", "settime", "events", "reset", "wifi"):
+        sub.add_parser(name)
     p = sub.add_parser("draw"); p.add_argument("image")
     p.add_argument("--full", action="store_true"); p.add_argument("--partial", action="store_true")
     p.add_argument("--no-dither", action="store_true")
     p.add_argument("--grey", action="store_true", help="4-level grey, full refresh (firmware 0.4+)")
     p = sub.add_parser("text"); p.add_argument("text"); p.add_argument("--size", type=int, default=64)
     p.add_argument("--full", action="store_true")
-    p = sub.add_parser("led"); p.add_argument("state", choices=["on", "off"])
+    p = sub.add_parser("led"); p.add_argument("state", choices=["on", "off", "blink"])
+    p.add_argument("--on-ms", type=int, default=200); p.add_argument("--off-ms", type=int, default=800)
+    p.add_argument("--count", type=int, default=0, help="blinks, 0 = until changed")
     p = sub.add_parser("buzz"); p.add_argument("hz", type=int, nargs="?", default=2700)
     p.add_argument("ms", type=int, nargs="?", default=100)
+    p = sub.add_parser("melody"); p.add_argument("notes", help=f"{', '.join(MELODIES)} or HZ:MS,HZ:MS,...")
+    p = sub.add_parser("settings"); p.add_argument("items", nargs="*", metavar="KEY=VALUE")
+    p = sub.add_parser("slides"); p.add_argument("src"); p.add_argument("dest")
+    p.add_argument("--no-grey", action="store_true")
     args = ap.parse_args(argv)
+
+    if args.cmd == "slides":
+        for path in export_slides(args.src, args.dest, grey=not args.no_grey):
+            print(path)
+        return
+    if args.cmd in ("settings", "wifi"):
+        if args.cmd == "settings":
+            changes = dict(parse_setting(i) for i in args.items)
+        else:
+            import getpass
+            changes = {"wifi_ssid": input("Wi-Fi network name: ").strip(),
+                       "wifi_pass": getpass.getpass("Wi-Fi password (not shown): ")}
+        via_daemon = daemon_request("POST" if changes else "GET", "/settings", changes or None)
+        if via_daemon is not None:
+            print(json.dumps(via_daemon, indent=2))
+            return
+        with Device(args.port, args.baud) as d:
+            print(json.dumps(d.settings(changes or None), indent=2))
+        return
 
     with Device(args.port, args.baud) as d:
         mode = MODE_FULL if getattr(args, "full", False) else MODE_PARTIAL if getattr(args, "partial", False) else MODE_AUTO
@@ -387,6 +549,9 @@ def main(argv=None):
             print(json.dumps(d.status(), indent=2))
         elif args.cmd == "ping":
             print(f"pong in {d.ping():.1f} ms")
+        elif args.cmd == "reset":
+            hello = d.reset_board()
+            print(json.dumps(hello) if hello else "no HELLO after reset")
         elif args.cmd == "draw":
             t = time.monotonic()
             if args.grey:
@@ -404,9 +569,14 @@ def main(argv=None):
         elif args.cmd == "clear":
             d.clear()
         elif args.cmd == "led":
-            d.led(args.state == "on")
+            if args.state == "blink":
+                d.led(True, args.on_ms, args.off_ms, args.count)
+            else:
+                d.led(args.state == "on")
         elif args.cmd == "buzz":
             d.buzz(args.hz, args.ms)
+        elif args.cmd == "melody":
+            d.melody(parse_notes(args.notes))
         elif args.cmd == "settime":
             d.set_time(); print(d.status().get("rtc"))
         elif args.cmd == "events":
@@ -414,8 +584,7 @@ def main(argv=None):
             while True:
                 f = d.next_event(timeout=3600)
                 if f and f.type == T_EVENT_BUTTON:
-                    key, kind, ms = struct.unpack("<BBH", f.payload[:4])
-                    print(json.dumps({"key": KEY_NAMES.get(key, key), "long": bool(kind), "ms": ms}), flush=True)
+                    print(json.dumps(decode_button(f.payload)), flush=True)
                 elif f and f.type == T_HELLO:
                     print("device rebooted:", f.text, flush=True)
 
@@ -423,7 +592,7 @@ def main(argv=None):
 if __name__ == "__main__":
     try:
         main()
-    except DeviceError as e:
+    except (DeviceError, ValueError) as e:
         sys.exit(f"error: {e}")
     except KeyboardInterrupt:
         pass
