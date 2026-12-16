@@ -71,6 +71,8 @@ static String statusJson() {
   String s = "{\"uptime_ms\":" + String(millis());
   s += ",\"temp_c\":" + (sht ? String(t, 2) : String("null"));
   s += ",\"humidity\":" + (sht ? String(rh, 1) : String("null"));
+  s += ",\"chip_temp_c\":" + String(temperatureRead(), 1);
+  s += ",\"cpu_mhz\":" + String(getCpuFrequencyMhz());
   s += ",\"temp_offset\":" + String(cfg.tempOffset, 2);
   s += ",\"battery_mv\":" + String(mv) + ",\"battery_pct\":" + String(batteryPct(mv));
   if (ch.ok) {
@@ -270,6 +272,7 @@ void setup() {
   hwInit();
   bool linkOk = linkInit();
   settingsLoad();
+  applyCpuClock();
   // Task watchdog on the loop: 30 s covers the slowest refresh and a Wi-Fi
   // fetch; the panel busy-wait and the long loops feed it.
   esp_task_wdt_init(30, true);

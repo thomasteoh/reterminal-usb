@@ -238,6 +238,7 @@ class BufStream : public Stream {
 
 static bool wifiUp() {
   if (WiFi.status() == WL_CONNECTED) return true;
+  setCpuFrequencyMhz(240);  // connect and fetch quickly; wifiDown restores cpu_mhz
   WiFi.mode(WIFI_STA);
   WiFi.setHostname("reterminal-e1001");
   WiFi.begin(cfg.wifiSsid.c_str(), cfg.wifiPass.c_str());
@@ -251,6 +252,7 @@ static bool wifiUp() {
 static void wifiDown() {
   WiFi.disconnect(true);
   WiFi.mode(WIFI_OFF);
+  applyCpuClock();
 }
 
 // .local names need mDNS; plain DNS cannot resolve them.

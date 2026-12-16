@@ -5,7 +5,7 @@
 #include <Arduino.h>
 #include <Adafruit_GFX.h>
 
-#define FW_VERSION "0.5.2"
+#define FW_VERSION "0.5.3"
 #define PROTO_VERSION 6  // 2: FB_CRC, timing in DRAW ACK; 3: 4-level grey;
                          // 4: XOR draws, gestures, melodies, LED patterns, SETTINGS, offline modes
                          // 5: zlib draws; 6: area cleans, grey region draws
@@ -79,6 +79,7 @@ struct Settings {
   int16_t partialTemp = 0;        // forced waveform temperature for partials (0 = driver's 110)
   int16_t fullTemp = 0;           // ... for full refreshes (0 = driver's 90, -1 = internal sensor)
   uint16_t panelIdleMs = 3000;    // turn panel power off this long after a partial (0 = never)
+  uint16_t cpuMhz = 240;          // CPU clock: 80, 160 or 240 (Wi-Fi fetches always run at 240)
   uint16_t cleanDelayS = 10;      // worn cells: partial now, clean them after this much quiet (0 = clean at once)
   uint16_t slideS = 300;          // SD slideshow interval
   uint16_t sdLogS = 0;            // append sensors to /log.csv on the card (0 = off)
@@ -86,6 +87,7 @@ struct Settings {
 };
 extern Settings cfg;
 void settingsLoad();
+void applyCpuClock();  // set the CPU to cfg.cpuMhz
 void settingsSave();
 bool settingsApplyJson(const uint8_t *p, size_t n, String &err);
 String settingsJson();  // secrets redacted

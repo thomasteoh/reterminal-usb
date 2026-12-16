@@ -28,6 +28,7 @@ void settingsLoad() {
   cfg.panelIdleMs = prefs.getUShort("idle_ms", cfg.panelIdleMs);
   cfg.slideS = prefs.getUShort("slide_s", cfg.slideS);
   cfg.cleanDelayS = prefs.getUShort("clean_delay_s", cfg.cleanDelayS);
+  cfg.cpuMhz = prefs.getUShort("cpu_mhz", cfg.cpuMhz);
   cfg.sdLogS = prefs.getUShort("sdlog_s", cfg.sdLogS);
   cfg.wifiSsid = prefs.getString("wifi_ssid", "");
   cfg.wifiPass = prefs.getString("wifi_pass", "");
@@ -38,6 +39,7 @@ void settingsLoad() {
   if (cfg.sleep > SLEEP_NEVER) cfg.sleep = SLEEP_BATTERY;
   if (cfg.offlineSource > SRC_WIFI) cfg.offlineSource = SRC_AUTO;
   if (cfg.fullEvery < 1) cfg.fullEvery = 1;
+  if (cfg.cpuMhz != 80 && cfg.cpuMhz != 160) cfg.cpuMhz = 240;
 }
 
 // Preferences only writes keys whose value changed, so saving everything is cheap on flash.
@@ -58,6 +60,7 @@ void settingsSave() {
   prefs.putUShort("idle_ms", cfg.panelIdleMs);
   prefs.putUShort("slide_s", cfg.slideS);
   prefs.putUShort("clean_delay_s", cfg.cleanDelayS);
+  prefs.putUShort("cpu_mhz", cfg.cpuMhz);
   prefs.putUShort("sdlog_s", cfg.sdLogS);
   prefs.putString("wifi_ssid", cfg.wifiSsid);
   prefs.putString("wifi_pass", cfg.wifiPass);
@@ -125,7 +128,7 @@ bool settingsApplyJson(const uint8_t *p, size_t n, String &err) {
     static const char *const known[] = {
         "full_every", "offline_after_s", "utc_offset_min", "temp_offset", "sleep", "offline_source",
         "clock", "clock_full_every", "local_buttons", "adaptive", "partial_temp", "full_temp",
-        "panel_idle_ms", "clean_delay_s", "slide_s", "sd_log_s", "wifi_ssid", "wifi_pass", "trmnl_url", "trmnl_key"};
+        "panel_idle_ms", "clean_delay_s", "cpu_mhz", "slide_s", "sd_log_s", "wifi_ssid", "wifi_pass", "trmnl_url", "trmnl_key"};
     bool ok = false;
     for (const char *k : known) ok |= strcmp(k, kv.key().c_str()) == 0;
     if (!ok) { err = String("unknown setting ") + kv.key().c_str(); return false; }
@@ -159,6 +162,8 @@ bool settingsApplyJson(const uint8_t *p, size_t n, String &err) {
   if (!takeInt(o["panel_idle_ms"], s.panelIdleMs, 0, 60000, "panel_idle_ms", err)) return false;
   if (!takeInt(o["slide_s"], s.slideS, 10, 65535, "slide_s", err)) return false;
   if (!takeInt(o["clean_delay_s"], s.cleanDelayS, 0, 3600, "clean_delay_s", err)) return false;
+  if (!takeInt(o["cpu_mhz"], s.cpuMhz, 80, 240, "cpu_mhz", err)) return false;
+  if (s.cpuMhz != 80 && s.cpuMhz != 160 && s.cpuMhz != 240) { err = "cpu_mhz must be 80, 160 or 240"; return false; }
   if (!takeInt(o["sd_log_s"], s.sdLogS, 0, 65535, "sd_log_s", err)) return false;
   if (!takeStr(o["wifi_ssid"], s.wifiSsid, 32, "wifi_ssid", err)) return false;
   if (!takeStr(o["wifi_pass"], s.wifiPass, 64, "wifi_pass", err)) return false;
@@ -168,8 +173,10 @@ bool settingsApplyJson(const uint8_t *p, size_t n, String &err) {
     err = "trmnl_url must start with http:// (https is not supported on the device)";
     return false;
   }
+  bool cpuChanged = s.cpuMhz != cfg.cpuMhz;
   cfg = s;
   settingsSave();
+  if (cpuChanged) applyCpuClock();
   return true;
 }
 
@@ -190,6 +197,7 @@ String settingsJson() {
   doc["panel_idle_ms"] = cfg.panelIdleMs;
   doc["slide_s"] = cfg.slideS;
   doc["clean_delay_s"] = cfg.cleanDelayS;
+  doc["cpu_mhz"] = cfg.cpuMhz;
   doc["sd_log_s"] = cfg.sdLogS;
   doc["wifi_ssid"] = cfg.wifiSsid;
   doc["wifi_pass_set"] = cfg.wifiPass.length() > 0;
@@ -204,3 +212,7 @@ String settingsJson() {
   serializeJson(doc, out);
   return out;
 }
+
+// The APB clock stays at 80 MHz at all three settings, so UART, SPI and I2C
+// timings do not change.
+void applyCpuClock() { setCpuFrequencyMhz(cfg.cpuMhz); }

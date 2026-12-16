@@ -1,4 +1,4 @@
-# reTerminal USB display protocol (v6, firmware 0.5.2)
+# reTerminal USB display protocol (v6, firmware 0.5.3)
 
 Transport: USB-C → CH340C → ESP32-S3 UART0, 1,000,000 baud, 8N1, no flow control. Measured on macOS: 921600 garbles (CH340C divisor error); 2,000,000 drops device-to-host bytes in the macOS driver; 1,000,000 passed 160/160 replies and 40/40 raw 48 KB uploads.
 Open the port with DTR and RTS both asserted (or left at the driver default).
@@ -97,7 +97,7 @@ then a full one.
 |---|---|---|
 | `80` | ACK | `status u8`, then optional UTF-8 text/JSON |
 | `82` | INFO | JSON: fw, proto, model, mac, width, height, bpp, grey_levels (v3), max_payload; v4: features, reset_reason, wake, boot_count; v5: feature `zlib`; v6: features `area_clean`, `grey_region` |
-| `83` | STATUS | JSON: uptime_ms, temp_c, humidity, battery_mv, rtc, rtc_valid, frames_drawn, crc_errors, partials_since_full, full_every, grey_active (v3), free_heap, free_psram; v4: temp_offset, battery_pct, usb_power, usb_power_source, vbus, charging, ghost_max, panel_powered, clean_pending (v6), offline, offline_source, offline_error, sd_card, reset_reason |
+| `83` | STATUS | JSON: uptime_ms, temp_c, humidity, battery_mv, rtc, rtc_valid, frames_drawn, crc_errors, partials_since_full, full_every, grey_active (v3), free_heap, free_psram; v4: temp_offset, battery_pct, usb_power, usb_power_source, vbus, charging, ghost_max, panel_powered, clean_pending (v6), chip_temp_c, cpu_mhz (0.5.3), offline, offline_source, offline_error, sd_card, reset_reason |
 | `84` | HELLO | INFO JSON, sent once at boot (also after each deep-sleep wake) |
 | `85` | ONLINE | none. Sent before handling the first valid frame after the device put its own content on the panel (offline mode, or the boot screen), so the host can redraw |
 | `86` | SETTINGS | JSON, secrets redacted (v4) |
@@ -145,6 +145,7 @@ them. `{"factory_reset": true}` restores the defaults.
 | `adaptive` | true | temperature-aware refresh policy (above) |
 | `partial_temp`, `full_temp` | 0 | waveform override: forced temperature 1–127, -1 = controller sensor, 0 = driver default (110 partial, 90 full) |
 | `clean_delay_s` | 10 | worn cells: partial first, area clean after this many quiet seconds; 0 = clean at once (v6) |
+| `cpu_mhz` | 240 | CPU clock: 80, 160 or 240. Serial and SPI timing are unaffected; Wi-Fi fetches run at 240 and return to this afterwards (0.5.3) |
 | `panel_idle_ms` | 3000 | turn the panel's high voltage off this long after a partial; 0 = keep on (the next partial is then ~150 ms faster) |
 | `slide_s` | 300 | SD slideshow interval |
 | `sd_log_s` | 0 | append temperature, humidity, battery and power state to `/log.csv` on the card every N s; 0 = off |
