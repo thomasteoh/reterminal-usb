@@ -5,9 +5,10 @@
 #include <Arduino.h>
 #include <Adafruit_GFX.h>
 
-#define FW_VERSION "0.5.0"
-#define PROTO_VERSION 4  // 2: FB_CRC, timing in DRAW ACK; 3: 4-level grey;
+#define FW_VERSION "0.5.1"
+#define PROTO_VERSION 5  // 2: FB_CRC, timing in DRAW ACK; 3: 4-level grey;
                          // 4: XOR draws, gestures, melodies, LED patterns, SETTINGS, offline modes
+                         // 5: zlib draws
 
 // ---- Pins (Seeed E1001 V1.2 schematic) -------------------------------------
 static const int PIN_EPD_SCK = 7, PIN_SPI_MISO = 8, PIN_EPD_MOSI = 9, PIN_EPD_CS = 10;
@@ -38,7 +39,7 @@ enum : uint8_t {
   ST_BAD_ARGS = 4, ST_DECODE = 5, ST_NO_MEM = 6, ST_STALE = 7,
 };
 enum : uint8_t { MODE_AUTO = 0, MODE_FULL = 1, MODE_PARTIAL = 2, MODE_NONE = 3, REFRESH_GREY = 4 };
-static const uint8_t FLAG_PACKBITS = 0x01, FLAG_GREY2 = 0x02, FLAG_XOR = 0x04;
+static const uint8_t FLAG_PACKBITS = 0x01, FLAG_GREY2 = 0x02, FLAG_XOR = 0x04, FLAG_ZLIB = 0x08;
 static const uint32_t MAX_PAYLOAD = 128 * 1024;
 
 // Button event kinds. COMBO's key field is a bitmask of the keys involved.

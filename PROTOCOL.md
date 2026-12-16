@@ -1,4 +1,4 @@
-# reTerminal USB display protocol (v4, firmware 0.5.0)
+# reTerminal USB display protocol (v5, firmware 0.5.1)
 
 Transport: USB-C → CH340C → ESP32-S3 UART0, 1,000,000 baud, 8N1, no flow control. Measured on macOS: 921600 garbles (CH340C divisor error); 2,000,000 drops device-to-host bytes in the macOS driver; 1,000,000 passed 160/160 replies and 40/40 raw 48 KB uploads.
 Open the port with DTR and RTS both asserted (or left at the driver default).
@@ -46,7 +46,7 @@ valid frame (for example the ESP32 boot ROM log) are ignored by both sides.
 | w | 2 | |
 | h | 2 | |
 | mode | 1 | 0 auto, 1 full, 2 partial, 3 none (update buffer only) |
-| flags | 1 | bit 0: data is PackBits-compressed; bit 1: 4-level grey (v3); bit 2: XOR delta (v4) |
+| flags | 1 | bit 0: data is PackBits-compressed; bit 1: 4-level grey (v3); bit 2: XOR delta (v4); bit 3: data is a zlib stream (v5, not with bit 0) |
 | crc32 | 4 | only with bit 2: CRC-32 of the whole buffer after applying the delta |
 | data | rest | 1 bpp, MSB first, **1 = black**, each row padded to whole bytes. Grey: 2 bpp, 4 pixels per byte, MSB first, **0 = black .. 3 = white** |
 
@@ -82,7 +82,7 @@ ends grey mode; the next refresh is then a full one.
 | Type | Name | Payload |
 |---|---|---|
 | `80` | ACK | `status u8`, then optional UTF-8 text/JSON |
-| `82` | INFO | JSON: fw, proto, model, mac, width, height, bpp, grey_levels (v3), max_payload; v4: features, reset_reason, wake, boot_count |
+| `82` | INFO | JSON: fw, proto, model, mac, width, height, bpp, grey_levels (v3), max_payload; v4: features, reset_reason, wake, boot_count; v5: feature `zlib` |
 | `83` | STATUS | JSON: uptime_ms, temp_c, humidity, battery_mv, rtc, rtc_valid, frames_drawn, crc_errors, partials_since_full, full_every, grey_active (v3), free_heap, free_psram; v4: temp_offset, battery_pct, usb_power, usb_power_source, vbus, charging, ghost_max, panel_powered, offline, offline_source, offline_error, sd_card, reset_reason |
 | `84` | HELLO | INFO JSON, sent once at boot (also after each deep-sleep wake) |
 | `85` | ONLINE | none. Sent before handling the first valid frame after the device put its own content on the panel (offline mode, or the boot screen), so the host can redraw |

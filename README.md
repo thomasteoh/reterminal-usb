@@ -6,7 +6,7 @@ When the Mac goes away the device carries on by itself (clock, SD slideshow,
 or a Wi-Fi TRMNL client) and deep-sleeps on battery.
 
 ```
-firmware/   PlatformIO project (ESP32-S3, Arduino, GxEPD2_4G)
+firmware/   PlatformIO project (ESP32-S3, Arduino, own UC8179 panel driver)
             src/: main (commands), link (framing), display (panel, refresh
             policy, saved frame), offline (clock, SD, Wi-Fi, sleep),
             buttons, hw (sensors, RTC, battery, LED, buzzer), settings (NVS)

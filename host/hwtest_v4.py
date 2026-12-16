@@ -89,7 +89,7 @@ def test_settings(d):
         except rt.DeviceError as e:
             check(f"bad setting {list(bad)[0]} rejected", e.code == 4, e.args[0].split("args ")[-1])
     hello = d.reset_board()
-    check("reset via DTR/RTS", hello is not None and hello.get("fw") == "0.5.0")
+    check("reset via DTR/RTS", hello is not None and str(hello.get("fw", "")).startswith("0.5."))
     time.sleep(3)
     s = d.settings()
     check("settings persist across reset", s["temp_offset"] == -1.25 and s["clock_full_every"] == 30)

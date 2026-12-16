@@ -260,6 +260,21 @@ class Grey(unittest.TestCase):
         self.assertTrue(flags & rt.FLAG_GREY2)
         self.assertEqual(unpackbits(body, len(data)) if flags & rt.FLAG_PACKBITS else body, data)
 
+    def test_zlib_only_when_device_offers_it(self):
+        data = rt.to_grey2(grey_image(), dither=False)
+        dev = fake_device()
+        dev.draw_grey(data)
+        self.assertFalse(dev.ser.last_draw[5] & rt.FLAG_ZLIB)
+        dev.hello = {"fw": "0.5.1", "proto": 5, "features": ["grey", "zlib"]}
+        dev.draw_grey(data)
+        flags, body = dev.ser.last_draw[5], dev.ser.last_draw[6]
+        self.assertTrue(flags & rt.FLAG_ZLIB)
+        self.assertFalse(flags & rt.FLAG_PACKBITS)
+        self.assertEqual(zlib.decompress(body), data)
+        dev.hello = {"fw": "0.5.0", "proto": 4, "features": ["grey"]}  # rebooted into older firmware
+        dev.draw_grey(data)
+        self.assertFalse(dev.ser.last_draw[5] & rt.FLAG_ZLIB)
+
     def test_worker_grey_draw_on_grey_firmware(self):
         w = self.worker(proto=3)
         w.draw(grey_image(), dither=False, grey=True)

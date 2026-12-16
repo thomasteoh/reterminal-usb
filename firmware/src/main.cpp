@@ -8,6 +8,7 @@
 #include <WiFi.h>
 #include <esp_sleep.h>
 #include <esp_task_wdt.h>
+#include <esp32s3/rom/miniz.h>
 
 uint32_t lastHostMs = 0;
 static bool onlinePending = false;  // tell the host its screen was replaced, at its next frame
@@ -51,7 +52,7 @@ static String infoJson() {
   s += ",\"width\":" + String(W) + ",\"height\":" + String(H) + ",\"bpp\":1,\"grey_levels\":4";
   s += ",\"max_payload\":" + String(MAX_PAYLOAD);
   s += ",\"features\":[\"grey\",\"xor\",\"gestures\",\"melody\",\"led_pattern\",\"settings\",\"persist\","
-       "\"offline_clock\",\"deep_sleep\",\"wifi_trmnl\",\"sd\"]";
+       "\"offline_clock\",\"deep_sleep\",\"wifi_trmnl\",\"sd\",\"zlib\"]";
   s += ",\"reset_reason\":\"" + String(resetReason()) + "\",\"wake\":\"" + String(wakeCause()) + "\"";
   s += ",\"boot_count\":" + String(bootCount) + "}";
   return s;
@@ -102,6 +103,18 @@ static String statusJson() {
 }
 
 // ---- DRAW -------------------------------------------------------------------
+// zlib stream into exactly n bytes, with the ESP32-S3 ROM inflater. Its state
+// (about 11 KB) is too big for the loop task's stack, so it lives on the heap.
+static bool zlibDecode(const uint8_t *src, uint32_t srcLen, uint8_t *dst, uint32_t n) {
+  static tinfl_decompressor *inf = nullptr;
+  if (!inf && !(inf = (tinfl_decompressor *)malloc(sizeof(tinfl_decompressor)))) return false;
+  tinfl_init(inf);
+  size_t inLen = srcLen, outLen = n;
+  tinfl_status st = tinfl_decompress(inf, src, &inLen, dst, dst, &outLen,
+                                     TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
+  return st == TINFL_STATUS_DONE && outLen == n;
+}
+
 // With FLAG_XOR the data is XORed into the current buffer, and a CRC32 of the
 // whole resulting buffer (1bpp canvas, or grey buffer for grey draws) follows
 // the header. On mismatch the XOR is undone and the draw refused (ST_STALE):
@@ -122,8 +135,12 @@ static void handleDraw(uint8_t seq, const uint8_t *p, uint32_t len) {
   const uint8_t *data = p + hdrLen;
   uint32_t dataLen = len - hdrLen;
   const uint8_t *bits;
+  if ((flags & FLAG_PACKBITS) && (flags & FLAG_ZLIB)) return sendAck(seq, ST_BAD_ARGS, "packbits and zlib both set");
   if (flags & FLAG_PACKBITS) {
     if (!packbitsDecode(data, dataLen, pixBuf, need)) return sendAck(seq, ST_DECODE, "packbits");
+    bits = pixBuf;
+  } else if (flags & FLAG_ZLIB) {
+    if (!zlibDecode(data, dataLen, pixBuf, need)) return sendAck(seq, ST_DECODE, "zlib");
     bits = pixBuf;
   } else {
     if (dataLen != need) return sendAck(seq, ST_BAD_LEN, "pixel data size");

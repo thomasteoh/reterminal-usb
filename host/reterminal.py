@@ -43,9 +43,10 @@ T_EVENT_BUTTON, T_LOG = 0x90, 0x91
 
 MODE_AUTO, MODE_FULL, MODE_PARTIAL, MODE_NONE = 0, 1, 2, 3
 REFRESH_GREY = 4  # reported in DRAW/REFRESH ACKs when a grey screen was refreshed
-FLAG_PACKBITS, FLAG_GREY2, FLAG_XOR = 0x01, 0x02, 0x04
+FLAG_PACKBITS, FLAG_GREY2, FLAG_XOR, FLAG_ZLIB = 0x01, 0x02, 0x04, 0x08
 GREY_PROTO = 3  # first protocol version with 4-level grey
 V4_PROTO = 4    # XOR draws, gestures, melodies, LED patterns, SETTINGS
+ZLIB_PROTO = 5  # zlib-compressed draws
 STATUS_NAMES = {0: "ok", 1: "bad crc", 2: "bad length", 3: "unknown command",
                 4: "bad args", 5: "decode error", 6: "no memory", 7: "stale"}
 KEY_NAMES = {0: "green", 1: "middle", 2: "left"}
@@ -190,6 +191,9 @@ class Device:
         self.timeout = timeout
         self.seq = 0
         self.events: deque[Frame] = deque()
+        # Whether DRAW may carry zlib data: learned from INFO and HELLO, so a
+        # reboot into older firmware turns it off again.
+        self.zlib_ok = False
         self.hello: dict | None = None
         # Called with button frames as soon as they arrive, also while a request
         # waits for its reply (a draw can take seconds). Others queue in events.
@@ -205,6 +209,19 @@ class Device:
         # False/False, 0/8 with True/True or the driver default).
         self.ser.dtr = True
         self.ser.rts = True
+
+    @property
+    def hello(self) -> dict | None:
+        return self._hello
+
+    @hello.setter
+    def hello(self, value: dict | None):
+        self._hello = value
+        if value:
+            self._learn(value)
+
+    def _learn(self, info: dict):
+        self.zlib_ok = "zlib" in info.get("features", ())
 
     def __enter__(self):
         self.open()
@@ -301,7 +318,9 @@ class Device:
         return (time.monotonic() - t) * 1000
 
     def info(self) -> dict:
-        return json.loads(self.request(T_INFO).text)
+        info = json.loads(self.request(T_INFO).text)
+        self._learn(info)
+        return info
 
     def status(self) -> dict:
         return json.loads(self.request(T_STATUS).text)
@@ -328,9 +347,12 @@ class Device:
         The device refuses with ST_STALE if its buffer was not what we think."""
         data, flags = bits, _flags
         if compress:
-            packed = packbits(bits)
-            if len(packed) < len(bits):
-                data, flags = packed, _flags | FLAG_PACKBITS
+            # zlib (protocol 5) is about half the size of PackBits on grey
+            # pictures; send whichever is smallest.
+            for flag, packed in ((FLAG_PACKBITS, packbits(bits)),
+                                 (FLAG_ZLIB, zlib.compress(bits, 9) if self.zlib_ok else None)):
+                if packed is not None and len(packed) < len(data):
+                    data, flags = packed, _flags | flag
         head = struct.pack("<HHHHBB", x, y, w, h, mode, flags | (FLAG_XOR if xor_crc is not None else 0))
         if xor_crc is not None:
             head += struct.pack("<I", xor_crc)

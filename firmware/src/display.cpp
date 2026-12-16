@@ -3,42 +3,12 @@
 #include <SPI.h>
 #include <LittleFS.h>
 #include <esp_task_wdt.h>
-#include <GxEPD2_4G_BW.h>
+#include "panel.h"
 #include <Fonts/FreeSansBold18pt7b.h>
 #include <Fonts/FreeSans12pt7b.h>
 #include <WiFi.h>
 
-// The driver keeps its "first write / first refresh" state private to force a
-// full refresh after init. We know better in two cases (a frame restored after
-// deep sleep, and refresh waveform overrides), so expose what we need.
-class Epd : public GxEPD2_750_GDEY075T7 {
- public:
-  using GxEPD2_750_GDEY075T7::GxEPD2_750_GDEY075T7;
-  bool powered() const { return _power_is_on; }
-  // The controller's previous/current buffers already hold what the panel shows.
-  void assumeWritten() { _initial_write = false; _initial_refresh = false; }
-  // Waveform selection. t > 0: force temperature t (selects an OTP waveform);
-  // t < 0: use the controller's internal sensor (the slow, full-range waveform).
-  void selectWaveform(int16_t t) {
-    if (t > 0) {
-      _writeCommand(0xE0); _writeData(0x02);  // TSFIX
-      _writeCommand(0xE5); _writeData((uint8_t)t);
-    } else {
-      _writeCommand(0xE0); _writeData(0x00);
-      _writeCommand(0x41); _writeData(0x00);  // internal sensor
-    }
-  }
-  // Full refresh of the already written buffers with a chosen waveform.
-  void refreshFullWith(int16_t t) {
-    selectWaveform(t);
-    if (!_power_is_on) { _writeCommand(0x04); _waitWhileBusy("power on", 140); _power_is_on = true; }
-    _writeCommand(0x12);
-    _waitWhileBusy("full refresh", 4000);
-    _initial_refresh = false;
-  }
-};
-
-static Epd epd(PIN_EPD_CS, PIN_EPD_DC, PIN_EPD_RST, PIN_EPD_BUSY);
+static Uc8179 epd(PIN_EPD_CS, PIN_EPD_DC, PIN_EPD_RST, PIN_EPD_BUSY);
 static SPIClass epdSpi(HSPI);
 SPIClass &sharedSpi() { return epdSpi; }  // the SD card is on the same bus
 
@@ -53,14 +23,21 @@ static uint32_t lastRefreshMs = 0, lastChangeMs = 0;
 static bool dirty = false;           // canvas differs from the saved frame
 static bool panelMatches = true;     // the panel shows the canvas (false after a MODE_NONE draw)
 
-static void busyCallback(const void *) { esp_task_wdt_reset(); }
+// Panel SPI clock. The UC8179 write cycle is specified down to 100 ns.
+static const uint32_t EPD_SPI_HZ = 10000000;
+
+// Runs every millisecond while the panel is busy (1-3.5 s per refresh): keep
+// LED patterns and melodies going and the watchdog fed.
+static void busyCallback() {
+  esp_task_wdt_reset();
+  hwService();
+}
 
 bool displayInit() {
   pixBuf = (uint8_t *)ps_malloc(GREY_BYTES);
   greyBuf = (uint8_t *)ps_malloc(GREY_BYTES);
   epdSpi.begin(PIN_EPD_SCK, PIN_SPI_MISO, PIN_EPD_MOSI, -1);
-  epd.selectSPI(epdSpi, SPISettings(4000000, MSBFIRST, SPI_MODE0));
-  epd.init(0);  // 0 = no diagnostics on Serial (it carries the protocol)
+  epd.begin(epdSpi, EPD_SPI_HZ);
   epd.setBusyCallback(busyCallback);
   // GFXcanvas1 mallocs its 48 KB buffer; with PSRAM enabled, it lands in PSRAM.
   canvas = new GFXcanvas1(W, H);
@@ -98,34 +75,39 @@ static int partialBudget() {
   if (t < 10) return max(1, cfg.fullEvery / 2);
   return cfg.fullEvery;
 }
-// Waveform for full refreshes: the driver forces 90 C (fast). Below 10 C use
-// the controller's own sensor instead, which picks the low-temperature waveform.
+// Waveform for full refreshes: forced 90 C (fast, as GxEPD2 did). Below 10 C
+// use the controller's own sensor instead, which picks the low-temperature
+// waveform.
 static int16_t fullWaveform() {
   if (cfg.fullTemp) return cfg.fullTemp;
   float t, rh;
   if (cfg.adaptive && tempCached(t, rh) && t < 10) return -1;
-  return 0;  // driver default
+  return 90;
 }
 
-static void doFull(const uint8_t *fb) {
-  epd.writeImageForFullRefresh(fb, 0, 0, W, H, true);
-  int16_t wf = fullWaveform();
-  if (wf) epd.refreshFullWith(wf);
-  else epd.refresh(false);
-  epd.powerOff();
+static void fullDone() {
   partialsSinceFull = 0;
   firstDraw = false;
   ghostReset();
 }
 
-static void doPartial(const uint8_t *fb, int x, int y, int w, int h) {
-  epd.writeImagePart(fb, x, y, W, H, x, y, w, h, true);
-  // Always select the partial waveform: a full refresh with an override may
-  // have left another one selected. 110 C is what the driver uses.
-  epd.selectWaveform(cfg.partialTemp ? cfg.partialTemp : 110);
-  epd.refresh(x, y, w, h);
+static void doFull(const uint8_t *fb) {
+  epd.full(fb, fullWaveform());
+  epd.powerOff();
+  fullDone();
+}
+
+// Returns false if the panel needed a full refresh instead.
+static bool doPartial(const uint8_t *fb, int x, int y, int w, int h) {
+  // 110 C selects the panel's fast OTP waveform, as GxEPD2 did.
+  if (!epd.partial(fb, x, y, w, h, cfg.partialTemp ? cfg.partialTemp : 110, fullWaveform())) {
+    epd.powerOff();
+    fullDone();
+    return false;
+  }
   partialsSinceFull++;
   forCells(x, y, w, h, [](uint16_t &c) { if (c < 65535) c++; });
+  return true;
 }
 
 // Returns the refresh actually used.
@@ -134,12 +116,9 @@ uint8_t refresh(uint8_t mode, int x, int y, int w, int h) {
   lastRefreshMs = millis();
   panelMatches = true;
   if (greyActive) {  // grey refresh is full-screen only
-    epd.writeImage_4G(greyBuf, 2, 0, 0, W, H, false);
-    epd.refresh(false);
+    epd.grey(greyBuf);
     epd.powerOff();
-    partialsSinceFull = 0;
-    firstDraw = false;
-    ghostReset();
+    fullDone();
     return REFRESH_GREY;
   }
   const uint8_t *fb = canvas->getBuffer();
@@ -151,15 +130,13 @@ uint8_t refresh(uint8_t mode, int x, int y, int w, int h) {
     full = worn;
   }
   if (full) { doFull(fb); return MODE_FULL; }
-  doPartial(fb, x, y, w, h);
-  return MODE_PARTIAL;
+  return doPartial(fb, x, y, w, h) ? MODE_PARTIAL : MODE_FULL;
 }
 
 uint8_t refreshBanner(int y, int h, bool full) {
   if (greyActive || full || firstDraw || !panelMatches) return refresh(MODE_FULL, 0, 0, W, H);
   lastRefreshMs = millis();
-  doPartial(canvas->getBuffer(), 0, y, W, h);
-  return MODE_PARTIAL;
+  return doPartial(canvas->getBuffer(), 0, y, W, h) ? MODE_PARTIAL : MODE_FULL;
 }
 
 // ---- Framebuffer helpers ---------------------------------------------------
@@ -213,8 +190,7 @@ bool panelPowered() { return epd.powered(); }
 
 void panelAssumeCanvas() {
   if (greyActive) return;  // grey refreshes are always full; nothing to restore
-  epd.assumeWritten();
-  epd.writeImageForFullRefresh(canvas->getBuffer(), 0, 0, W, H, true);
+  epd.assumeShown(canvas->getBuffer());
   firstDraw = false;
   panelMatches = true;
 }

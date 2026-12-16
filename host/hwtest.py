@@ -47,6 +47,7 @@ def main():
     d = rt.Device(timeout=5)
     d.open()
     time.sleep(0.2)
+    d.info()  # learns whether the firmware takes zlib draws
     try:
         return run(d)
     finally:
@@ -92,6 +93,19 @@ def run(d):
     f = ack_for(d, 205)
     check("short PackBits data rejected", f is not None and f.payload[:1] == bytes([5]))
 
+    # zlib draws (protocol 5): truncated or wrong-size streams are refused.
+    if d.zlib_ok:
+        z = zlib.compress(bytes(48000))
+        for name, data in (("truncated", z[:-6]), ("wrong size", zlib.compress(bytes(47999))), ("garbage", b"\x78\x9c" + os.urandom(64))):
+            payload = struct.pack("<HHHHBB", 0, 0, 800, 480, rt.MODE_NONE, rt.FLAG_ZLIB) + data
+            d.ser.write(raw_frame(rt.T_DRAW, 209, payload))
+            f = ack_for(d, 209)
+            check(f"bad zlib data rejected: {name}", f is not None and f.payload[:1] == bytes([5]))
+        payload = struct.pack("<HHHHBB", 0, 0, 800, 480, rt.MODE_NONE, rt.FLAG_ZLIB | rt.FLAG_PACKBITS) + z
+        d.ser.write(raw_frame(rt.T_DRAW, 210, payload))
+        f = ack_for(d, 210)
+        check("zlib with PackBits rejected", f is not None and f.payload[:1] == bytes([4]))
+
     payload = struct.pack("<HHHHBB", 0, 0, 16, 2, rt.MODE_NONE, 0) + b"\x00" * 3
     d.ser.write(raw_frame(rt.T_DRAW, 206, payload))
     f = ack_for(d, 206)
@@ -109,6 +123,10 @@ def run(d):
     img = os.urandom(48000)
     d.draw_bits(img, mode=rt.MODE_NONE)
     check("framebuffer matches full frame", d.fb_crc() == zlib.crc32(img))
+    if d.zlib_ok:
+        img = bytes(48000 - 4800) + os.urandom(4800)  # compressible, so zlib is chosen
+        r = d.draw_bits(img, mode=rt.MODE_NONE)
+        check("framebuffer matches zlib frame", d.fb_crc() == zlib.crc32(img), f"{r['bytes_sent']} bytes sent")
 
     # Partial-byte region: a w=12 region must not touch pixels 12-15.
     fb = bytearray(img)
