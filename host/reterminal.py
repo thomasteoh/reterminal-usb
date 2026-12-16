@@ -43,10 +43,13 @@ T_EVENT_BUTTON, T_LOG = 0x90, 0x91
 
 MODE_AUTO, MODE_FULL, MODE_PARTIAL, MODE_NONE = 0, 1, 2, 3
 REFRESH_GREY = 4  # reported in DRAW/REFRESH ACKs when a grey screen was refreshed
+REFRESH_AREA = 5       # full waveform on the cells around the draw only (protocol 6)
+REFRESH_GREY_AREA = 6  # grey waveform on the draw's region only (protocol 6)
 FLAG_PACKBITS, FLAG_GREY2, FLAG_XOR, FLAG_ZLIB = 0x01, 0x02, 0x04, 0x08
 GREY_PROTO = 3  # first protocol version with 4-level grey
 V4_PROTO = 4    # XOR draws, gestures, melodies, LED patterns, SETTINGS
 ZLIB_PROTO = 5  # zlib-compressed draws
+AREA_PROTO = 6  # area cleans, grey region draws
 STATUS_NAMES = {0: "ok", 1: "bad crc", 2: "bad length", 3: "unknown command",
                 4: "bad args", 5: "decode error", 6: "no memory", 7: "stale"}
 KEY_NAMES = {0: "green", 1: "middle", 2: "left"}
@@ -335,10 +338,12 @@ class Device:
             raise DeviceError(f"malformed FB_CRC reply: type 0x{reply.type:02x}, {len(reply.payload)} bytes")
         return struct.unpack("<I", reply.payload[1:5])[0]
 
-    def draw_grey(self, data: bytes, mode=MODE_AUTO, compress=True) -> dict:
-        """Full-screen 4-level grey from to_grey2() output. Always a full
-        (grey) refresh unless mode is MODE_NONE. Needs protocol 3+."""
-        return self.draw_bits(data, mode=mode, compress=compress, _flags=FLAG_GREY2)
+    def draw_grey(self, data: bytes, mode=MODE_AUTO, compress=True, x=0, y=0, w=W, h=H) -> dict:
+        """4-level grey from to_grey2() output. Always a grey (full-waveform)
+        refresh unless mode is MODE_NONE. Needs protocol 3+; a region (x and w
+        multiples of 8) needs the "grey_region" feature (protocol 6), and
+        refreshes only that window when the panel already shows grey."""
+        return self.draw_bits(data, x, y, w, h, mode=mode, compress=compress, _flags=FLAG_GREY2)
 
     def draw_bits(self, bits: bytes, x=0, y=0, w=W, h=H, mode=MODE_AUTO, compress=True, _flags=0,
                   xor_crc: int | None = None) -> dict:

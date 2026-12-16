@@ -113,13 +113,17 @@ def test_persistence(d):
 
 def test_ghost_and_power(d):
     d.set_config(full_every=3, offline_after_s=0)
+    area = "area_clean" in d.info().get("features", [])
+    if area:
+        d.settings({"clean_delay_s": 0})
     img = bytearray(rt.to_bits(rt.test_pattern(), dither=True))
     d.draw_bits(bytes(img), mode=rt.MODE_FULL)
     kinds = []
-    for i in range(4):  # same cell, 4 partials: P P P F
+    for i in range(4):  # same cell, 4 partials: P P P, then a clean (area or full)
         block = os.urandom(8 * 40)
         kinds.append(d.draw_bits(block, x=80, y=80, w=64, h=40)["refresh"])
-    check("repeated partials in one cell force a full refresh", kinds == [2, 2, 2, 1], kinds)
+    want = [2, 2, 2, rt.REFRESH_AREA if area else 1]
+    check("repeated partials in one cell force a clean", kinds == want, kinds)
     kinds = []
     for i in range(4):  # 4 partials in different cells: all partial
         block = os.urandom(8 * 40)
@@ -128,7 +132,48 @@ def test_ghost_and_power(d):
     check("panel powered right after a partial", d.status()["panel_powered"])
     time.sleep(3.5)
     check("panel powered off after idle", not d.status()["panel_powered"])
+    if area:
+        test_deferred_clean(d)
+        test_grey_region(d)
     d.set_config(full_every=10, offline_after_s=0)
+
+
+def test_deferred_clean(d):
+    d.settings({"clean_delay_s": 3})
+    d.draw_bits(rt.to_bits(rt.test_pattern(), dither=True), mode=rt.MODE_FULL)
+    kinds = []
+    for i in range(4):  # budget 3: the 4th is still a partial, its clean waits
+        kinds.append(d.draw_bits(os.urandom(8 * 40), x=80, y=80, w=64, h=40)["refresh"])
+    check("worn cell drawn with a partial first", kinds == [2, 2, 2, 2], kinds)
+    check("clean pending", d.status().get("clean_pending") is True)
+    time.sleep(5.5)
+    s = d.status()
+    check("deferred clean done after quiet", s.get("clean_pending") is False and s.get("ghost_max") == 0,
+          f"ghost_max {s.get('ghost_max')}")
+    kinds = [d.draw_bits(os.urandom(8 * 40), x=80, y=80, w=64, h=40)["refresh"] for _ in range(7)]
+    check("twice the budget cleans at once", kinds == [2, 2, 2, 2, 2, 2, rt.REFRESH_AREA], kinds)
+    d.settings({"clean_delay_s": 10})
+
+
+def test_grey_region(d):
+    from PIL import Image
+    img = Image.new("L", (rt.W, rt.H), 255)
+    for i, v in enumerate(rt.GREY_LEVELS):
+        img.paste(v, (i * 200, 0, i * 200 + 200, rt.H))
+    full = bytearray(rt.to_grey2(img, dither=False))
+    r = d.draw_grey(bytes(full), mode=rt.MODE_AUTO)
+    check("grey full screen", r["refresh"] == rt.REFRESH_GREY, r)
+    img.paste(85, (160, 120, 400, 200))
+    r = d.draw_grey(rt.to_grey2(img.crop((160, 120, 400, 200)), dither=False), x=160, y=120, w=240, h=80)
+    check("grey region refreshes its window", r["refresh"] == rt.REFRESH_GREY_AREA, r)
+    check("grey buffer matches after region", d.fb_crc(grey=True) == zlib.crc32(rt.to_grey2(img, dither=False)))
+    r = d.draw_bits(bytes(8 * 40), x=640, y=400, w=64, h=40)  # 1bpp region on a grey screen
+    check("1bpp region on grey refreshes its window", r["refresh"] == rt.REFRESH_GREY_AREA, r)
+    try:
+        d.draw_grey(bytes(3 * 2), mode=rt.MODE_NONE, compress=False, x=8, y=0, w=12, h=2)
+        check("grey region width not multiple of 8 rejected", False)
+    except rt.DeviceError as e:
+        check("grey region width not multiple of 8 rejected", e.code == 4, e)  # bad args
 
 
 def test_offline(d):
@@ -199,7 +244,8 @@ def main():
             test_sleep(d)
     finally:
         try:
-            d.settings({k: saved[k] for k in ("sleep", "offline_source", "clock", "temp_offset")})
+            d.settings({k: saved[k] for k in ("sleep", "offline_source", "clock", "temp_offset", "clean_delay_s")
+                        if k in saved})
             d.set_config(saved["full_every"], saved["offline_after_s"], saved["utc_offset_min"])
         except rt.DeviceError as e:
             print("warning: could not restore settings:", e)

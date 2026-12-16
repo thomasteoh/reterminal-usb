@@ -122,6 +122,9 @@ class DeviceWorker(threading.Thread):
     def supports_v4(self) -> bool:
         return int((self.info or {}).get("proto", 0)) >= rt.V4_PROTO
 
+    def supports(self, feature: str) -> bool:
+        return feature in (self.info or {}).get("features", ())
+
     def draw(self, img: Image.Image, mode=rt.MODE_AUTO, dither=True, x=0, y=0, w=rt.W, h=rt.H,
              grey=False) -> dict:
         """Render on this thread's caller, send on the device thread. grey:
@@ -144,14 +147,26 @@ class DeviceWorker(threading.Thread):
                 trusted = self.fb_trusted and self.device_grey
                 if trusted and same and mode in (rt.MODE_AUTO, rt.MODE_NONE):
                     return self._skipped()
+                # Send only the box that changed (protocol 6): the device then
+                # refreshes just that window instead of flashing the whole screen.
+                rx, ry, rw, rh = 0, 0, rt.W, rt.H
+                if trusted and self.supports("grey_region") and mode in (rt.MODE_AUTO, rt.MODE_PARTIAL, rt.MODE_NONE):
+                    box = ImageChops.difference(old, q).getbbox()
+                    if box is not None:
+                        left, right = box[0] - box[0] % 8, min(rt.W, box[2] + (-box[2]) % 8)
+                        rx, ry, rw, rh = left, box[1], right - left, box[3] - box[1]
+                crop = (rx, ry, rx + rw, ry + rh)
+                sub = data if rw * rh == rt.W * rt.H else rt.to_grey2(q.crop(crop), dither=False)
                 result = None
                 if trusted and self.supports_v4():
-                    delta = bytes(a ^ b for a, b in zip(rt.to_grey2(old, dither=False), data))
-                    if self._xor_pays(delta, data):
-                        result = self._try_xor(lambda: d.draw_bits(delta, mode=mode, _flags=rt.FLAG_GREY2,
+                    delta = bytes(a ^ b for a, b in zip(rt.to_grey2(old.crop(crop), dither=False), sub))
+                    if self._xor_pays(delta, sub):
+                        result = self._try_xor(lambda: d.draw_bits(delta, rx, ry, rw, rh, mode, _flags=rt.FLAG_GREY2,
                                                                    xor_crc=zlib.crc32(data)))
                 if result is None:
-                    result = d.draw_grey(data, mode)
+                    result = d.draw_grey(sub, mode, x=rx, y=ry, w=rw, h=rh)
+                if (rx, ry, rw, rh) != (0, 0, rt.W, rt.H):
+                    result["region"] = [rx, ry, rw, rh]
                 with self._lock:
                     self.composite = q
                     self.has_content = True

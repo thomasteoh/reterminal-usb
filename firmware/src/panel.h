@@ -32,6 +32,12 @@ class Uc8179 {
   // fullT) and returns false when the controller has no black-and-white base
   // image for a differential update (after a reset or a grey refresh).
   bool partial(const uint8_t *fb, int x, int y, int w, int h, int16_t t, int16_t fullT);
+  // Full-waveform refresh of one rectangle only (x, w multiples of 8): the
+  // rest of the panel is not driven. Falls back to full() like partial().
+  bool fullArea(const uint8_t *fb, int x, int y, int w, int h, int16_t t);
+  // Grey refresh of one rectangle of a full-screen grey buffer (x, w multiples
+  // of 8). The rest of the panel is not driven.
+  void greyArea(const uint8_t *grey, int x, int y, int w, int h);
   // grey: 2bpp, MSB first, 0 black .. 3 white, W/4 bytes per row. Full screen.
   void grey(const uint8_t *grey);
   // The panel already shows fb (e.g. after deep sleep): load it as the base
@@ -56,6 +62,7 @@ class Uc8179 {
   void selectWaveform(int16_t t);
   void powerOn();
   void setArea(int x, int y, int w, int h);
+  void writeGrey(const uint8_t *g, int x, int y, int w, int h);
   void writeBw(uint8_t command, const uint8_t *fb, int x, int y, int w, int h);
   void update(const char *what, uint32_t timeoutMs);
 

@@ -52,7 +52,7 @@ static String infoJson() {
   s += ",\"width\":" + String(W) + ",\"height\":" + String(H) + ",\"bpp\":1,\"grey_levels\":4";
   s += ",\"max_payload\":" + String(MAX_PAYLOAD);
   s += ",\"features\":[\"grey\",\"xor\",\"gestures\",\"melody\",\"led_pattern\",\"settings\",\"persist\","
-       "\"offline_clock\",\"deep_sleep\",\"wifi_trmnl\",\"sd\",\"zlib\"]";
+       "\"offline_clock\",\"deep_sleep\",\"wifi_trmnl\",\"sd\",\"zlib\",\"area_clean\",\"grey_region\"]";
   s += ",\"reset_reason\":\"" + String(resetReason()) + "\",\"wake\":\"" + String(wakeCause()) + "\"";
   s += ",\"boot_count\":" + String(bootCount) + "}";
   return s;
@@ -89,6 +89,7 @@ static String statusJson() {
   s += ",\"crc_errors\":" + String(crcErrors);
   s += ",\"partials_since_full\":" + String(partialsSinceFull);
   s += ",\"ghost_max\":" + String(ghostMax());
+  s += ",\"clean_pending\":" + String(cleanPending() ? "true" : "false");
   s += ",\"full_every\":" + String(cfg.fullEvery);
   s += ",\"grey_active\":" + String(greyActive ? "true" : "false");
   s += ",\"panel_powered\":" + String(panelPowered() ? "true" : "false");
@@ -127,11 +128,11 @@ static void handleDraw(uint8_t seq, const uint8_t *p, uint32_t len) {
   bool fullScreen = x == 0 && y == 0 && w == W && h == H;
   if (w == 0 || h == 0 || x + w > W || y + h > H || (x % 8) != 0)
     return sendAck(seq, ST_BAD_ARGS, "region out of bounds or x not multiple of 8");
-  if (grey && !fullScreen) return sendAck(seq, ST_BAD_ARGS, "grey draws must be full screen");
+  if (grey && (w % 8) != 0) return sendAck(seq, ST_BAD_ARGS, "grey draws need a width multiple of 8");
   uint32_t hdrLen = xorMode ? 14 : 10;
   if (len < hdrLen) return sendAck(seq, ST_BAD_LEN);
   uint32_t expectCrc = xorMode ? rd32(p + 10) : 0;
-  uint32_t need = grey ? GREY_BYTES : (uint32_t)((w + 7) / 8) * h;
+  uint32_t need = grey ? (uint32_t)(w / 4) * h : (uint32_t)((w + 7) / 8) * h;
   const uint8_t *data = p + hdrLen;
   uint32_t dataLen = len - hdrLen;
   const uint8_t *bits;
@@ -150,13 +151,15 @@ static void handleDraw(uint8_t seq, const uint8_t *p, uint32_t len) {
   if (grey) {
     if (xorMode) {
       if (!greyActive) return sendAck(seq, ST_STALE, "no grey screen to xor");
-      for (uint32_t i = 0; i < need; i++) greyBuf[i] ^= bits[i];
+      greyBlit(x, y, w, h, bits, true);
       if (fbCrc(true) != expectCrc) {
-        for (uint32_t i = 0; i < need; i++) greyBuf[i] ^= bits[i];
+        greyBlit(x, y, w, h, bits, true);
         return sendAck(seq, ST_STALE, "grey buffer differs from host copy");
       }
     } else {
-      memcpy(greyBuf, bits, need);
+      // A grey region on a black-and-white screen: the rest becomes grey too.
+      if (!greyActive && !fullScreen) canvasToGrey(0, 0, W, H);
+      greyBlit(x, y, w, h, bits, false);
     }
     greyActive = true;
     greyToCanvas();

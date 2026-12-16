@@ -27,6 +27,7 @@ void settingsLoad() {
   cfg.fullTemp = prefs.getShort("f_temp", cfg.fullTemp);
   cfg.panelIdleMs = prefs.getUShort("idle_ms", cfg.panelIdleMs);
   cfg.slideS = prefs.getUShort("slide_s", cfg.slideS);
+  cfg.cleanDelayS = prefs.getUShort("clean_delay_s", cfg.cleanDelayS);
   cfg.sdLogS = prefs.getUShort("sdlog_s", cfg.sdLogS);
   cfg.wifiSsid = prefs.getString("wifi_ssid", "");
   cfg.wifiPass = prefs.getString("wifi_pass", "");
@@ -56,6 +57,7 @@ void settingsSave() {
   prefs.putShort("f_temp", cfg.fullTemp);
   prefs.putUShort("idle_ms", cfg.panelIdleMs);
   prefs.putUShort("slide_s", cfg.slideS);
+  prefs.putUShort("clean_delay_s", cfg.cleanDelayS);
   prefs.putUShort("sdlog_s", cfg.sdLogS);
   prefs.putString("wifi_ssid", cfg.wifiSsid);
   prefs.putString("wifi_pass", cfg.wifiPass);
@@ -123,7 +125,7 @@ bool settingsApplyJson(const uint8_t *p, size_t n, String &err) {
     static const char *const known[] = {
         "full_every", "offline_after_s", "utc_offset_min", "temp_offset", "sleep", "offline_source",
         "clock", "clock_full_every", "local_buttons", "adaptive", "partial_temp", "full_temp",
-        "panel_idle_ms", "slide_s", "sd_log_s", "wifi_ssid", "wifi_pass", "trmnl_url", "trmnl_key"};
+        "panel_idle_ms", "clean_delay_s", "slide_s", "sd_log_s", "wifi_ssid", "wifi_pass", "trmnl_url", "trmnl_key"};
     bool ok = false;
     for (const char *k : known) ok |= strcmp(k, kv.key().c_str()) == 0;
     if (!ok) { err = String("unknown setting ") + kv.key().c_str(); return false; }
@@ -156,6 +158,7 @@ bool settingsApplyJson(const uint8_t *p, size_t n, String &err) {
   if (!takeInt(o["full_temp"], s.fullTemp, -1, 127, "full_temp", err)) return false;
   if (!takeInt(o["panel_idle_ms"], s.panelIdleMs, 0, 60000, "panel_idle_ms", err)) return false;
   if (!takeInt(o["slide_s"], s.slideS, 10, 65535, "slide_s", err)) return false;
+  if (!takeInt(o["clean_delay_s"], s.cleanDelayS, 0, 3600, "clean_delay_s", err)) return false;
   if (!takeInt(o["sd_log_s"], s.sdLogS, 0, 65535, "sd_log_s", err)) return false;
   if (!takeStr(o["wifi_ssid"], s.wifiSsid, 32, "wifi_ssid", err)) return false;
   if (!takeStr(o["wifi_pass"], s.wifiPass, 64, "wifi_pass", err)) return false;
@@ -186,6 +189,7 @@ String settingsJson() {
   doc["full_temp"] = cfg.fullTemp;
   doc["panel_idle_ms"] = cfg.panelIdleMs;
   doc["slide_s"] = cfg.slideS;
+  doc["clean_delay_s"] = cfg.cleanDelayS;
   doc["sd_log_s"] = cfg.sdLogS;
   doc["wifi_ssid"] = cfg.wifiSsid;
   doc["wifi_pass_set"] = cfg.wifiPass.length() > 0;

@@ -195,7 +195,7 @@ void Uc8179::setArea(int x, int y, int w, int h) {
   x &= ~7;
   const uint8_t d[] = {(uint8_t)(x >> 8), (uint8_t)x, (uint8_t)(xe >> 8), (uint8_t)xe,
                        (uint8_t)(y >> 8), (uint8_t)y, (uint8_t)(ye >> 8), (uint8_t)ye,
-                       0x01};  // gates scan inside and outside the window
+                       0x01};  // gates scan inside and outside the window (tested: both look the same)
   cmdData(0x90, d, sizeof(d));
 }
 
@@ -250,26 +250,58 @@ bool Uc8179::partial(const uint8_t *fb, int x, int y, int w, int h, int16_t t, i
   return true;  // N2OCP made old = new
 }
 
-void Uc8179::grey(const uint8_t *g) {
-  ensureGrey();
+// A rectangle of the grey buffer into both planes, inside the partial window.
+void Uc8179::writeGrey(const uint8_t *g, int x, int y, int w, int h) {
   cmd(0x91);
-  setArea(0, 0, W, H);
+  setArea(x, y, w, h);
   for (int plane = 0; plane < 2; plane++) {
     const uint8_t *lut = plane ? lutNew : lutOld;
     cmd(plane ? 0x13 : 0x10);
     spi_->beginTransaction(settings_);
     digitalWrite(cs_, LOW);
     size_t n = 0;
-    for (uint32_t i = 0; i < (uint32_t)W * H / 4; i += 2) {
-      blk[n++] = (lut[g[i]] << 4) | lut[g[i + 1]];
-      if (n == sizeof(blk)) { spi_->writeBytes(blk, n); n = 0; }
+    for (int row = y; row < y + h; row++) {
+      const uint8_t *src = g + row * (W / 4) + x / 4;
+      for (int i = 0; i < w / 4; i += 2) {
+        blk[n++] = (lut[src[i]] << 4) | lut[src[i + 1]];
+        if (n == sizeof(blk)) { spi_->writeBytes(blk, n); n = 0; }
+      }
     }
     if (n) spi_->writeBytes(blk, n);
     digitalWrite(cs_, HIGH);
     spi_->endTransaction();
   }
   cmd(0x92);
+}
+
+void Uc8179::grey(const uint8_t *g) {
+  ensureGrey();
+  writeGrey(g, 0, 0, W, H);
   update("grey refresh", 10000);
+}
+
+void Uc8179::greyArea(const uint8_t *g, int x, int y, int w, int h) {
+  ensureGrey();
+  writeGrey(g, x, y, w, h);
+  cmd(0x91);
+  setArea(x, y, w, h);
+  update("grey area refresh", 10000);
+  cmd(0x92);
+}
+
+bool Uc8179::fullArea(const uint8_t *fb, int x, int y, int w, int h, int16_t t) {
+  if (mode_ != M_BW || !bwBase_) {
+    full(fb, t);
+    return false;
+  }
+  writeBw(0x10, fb, x, y, w, h);  // old = new inside: the full waveform for every pixel there
+  writeBw(0x13, fb, x, y, w, h);
+  selectWaveform(t);
+  cmd(0x91);
+  setArea(x, y, w, h);
+  update("area refresh", 10000);
+  cmd(0x92);
+  return true;
 }
 
 void Uc8179::assumeShown(const uint8_t *fb) {

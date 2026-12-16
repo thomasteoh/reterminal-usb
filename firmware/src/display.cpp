@@ -46,12 +46,35 @@ bool displayInit() {
 }
 
 // ---- Ghosting map ----------------------------------------------------------
-// Partial refreshes leave ghosts where they draw, so count them per 80x80 cell
-// and do a full refresh when any cell the next partial touches has had
-// fullEvery of them. Scattered updates no longer force full refreshes early,
-// and a busy clock area still gets cleaned up.
+// Partial refreshes leave ghosts where they draw, so count them per 80x80 cell.
+// When a cell the next partial touches has had fullEvery of them, clean it
+// with the full waveform: only that area of the panel flashes (an "area
+// clean"), unless it covers most of the screen. With cleanDelayS the draw
+// goes out as a partial first and the clean waits until the screen has been
+// quiet that long, so updates stay fast.
 static const int CELL = 80, GW = W / CELL, GH = H / CELL;
 static uint16_t ghost[GH][GW];
+
+struct Rect {
+  int x0 = W, y0 = H, x1 = 0, y1 = 0;  // empty
+  bool empty() const { return x1 <= x0 || y1 <= y0; }
+  uint32_t area() const { return empty() ? 0 : (uint32_t)(x1 - x0) * (y1 - y0); }
+  void add(const Rect &o) {
+    if (o.empty()) return;
+    x0 = min(x0, o.x0); y0 = min(y0, o.y0); x1 = max(x1, o.x1); y1 = max(y1, o.y1);
+  }
+  bool contains(const Rect &o) const { return o.empty() || (x0 <= o.x0 && y0 <= o.y0 && x1 >= o.x1 && y1 >= o.y1); }
+};
+static Rect rectOf(int x, int y, int w, int h) { Rect r; r.x0 = x; r.y0 = y; r.x1 = x + w; r.y1 = y + h; return r; }
+// The cells a region touches, as pixels.
+static Rect cellsOf(int x, int y, int w, int h) {
+  return rectOf(x / CELL * CELL, y / CELL * CELL, (x + w + CELL - 1) / CELL * CELL - x / CELL * CELL,
+                (y + h + CELL - 1) / CELL * CELL - y / CELL * CELL);
+}
+// Areas bigger than this get a whole-screen refresh: about as quick, and the
+// whole panel gets cleaned.
+static const uint32_t AREA_MAX = (uint32_t)W * H / 2;
+static Rect pendingClean;  // worn cells waiting for a deferred clean
 
 static void ghostReset() { memset(ghost, 0, sizeof(ghost)); }
 template <typename F>
@@ -65,6 +88,7 @@ uint16_t ghostMax() {
     for (uint16_t v : row) m = max(m, v);
   return m;
 }
+bool cleanPending() { return !pendingClean.empty(); }
 
 // Cold panels ghost more and refresh slower; the panel's fast waveforms are
 // specified for 0-50 C. Returns the partial budget per cell, 0 = no partials.
@@ -85,58 +109,100 @@ static int16_t fullWaveform() {
   return 90;
 }
 
+static bool panelGrey = false;  // the panel shows greyBuf, from a grey refresh
+
 static void fullDone() {
   partialsSinceFull = 0;
   firstDraw = false;
   ghostReset();
+  pendingClean = Rect();
 }
 
-static void doFull(const uint8_t *fb) {
+static uint8_t doFull(const uint8_t *fb) {
   epd.full(fb, fullWaveform());
   epd.powerOff();
   fullDone();
+  panelGrey = false;
+  return MODE_FULL;
 }
 
-// Returns false if the panel needed a full refresh instead.
-static bool doPartial(const uint8_t *fb, int x, int y, int w, int h) {
+// Full waveform inside r only. Cells wholly inside r start counting again.
+static uint8_t doArea(const uint8_t *fb, const Rect &r) {
+  if (r.area() > AREA_MAX) return doFull(fb);
+  bool ok = epd.fullArea(fb, r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0, fullWaveform());
+  epd.powerOff();
+  if (!ok) {  // the panel needed a whole-screen refresh
+    fullDone();
+    panelGrey = false;
+    return MODE_FULL;
+  }
+  for (int cy = 0; cy < GH; cy++)
+    for (int cx = 0; cx < GW; cx++)
+      if (r.contains(rectOf(cx * CELL, cy * CELL, CELL, CELL))) ghost[cy][cx] = 0;
+  if (r.contains(pendingClean)) pendingClean = Rect();
+  return REFRESH_AREA;
+}
+
+static uint8_t doPartial(const uint8_t *fb, int x, int y, int w, int h) {
   // 110 C selects the panel's fast OTP waveform, as GxEPD2 did.
   if (!epd.partial(fb, x, y, w, h, cfg.partialTemp ? cfg.partialTemp : 110, fullWaveform())) {
     epd.powerOff();
     fullDone();
-    return false;
+    panelGrey = false;
+    return MODE_FULL;
   }
   partialsSinceFull++;
   forCells(x, y, w, h, [](uint16_t &c) { if (c < 65535) c++; });
-  return true;
+  return MODE_PARTIAL;
+}
+
+// Grey refreshes always use the full grey waveform; a region refreshes only
+// its own window, if the rest of the panel already shows greyBuf.
+static uint8_t doGrey(uint8_t mode, int x, int y, int w, int h, bool wasMatching) {
+  int x0 = x & ~7, x1 = min((x + w + 7) & ~7, W);
+  bool whole = mode == MODE_FULL || !panelGrey || !wasMatching || (uint32_t)(x1 - x0) * h > AREA_MAX;
+  if (whole) epd.grey(greyBuf);
+  else epd.greyArea(greyBuf, x0, y, x1 - x0, h);
+  epd.powerOff();
+  if (whole) fullDone();
+  panelGrey = true;
+  return whole ? REFRESH_GREY : REFRESH_GREY_AREA;
 }
 
 // Returns the refresh actually used.
 uint8_t refresh(uint8_t mode, int x, int y, int w, int h) {
   if (mode == MODE_NONE) { panelMatches = false; return MODE_NONE; }
+  bool wasMatching = panelMatches;
   lastRefreshMs = millis();
   panelMatches = true;
-  if (greyActive) {  // grey refresh is full-screen only
-    epd.grey(greyBuf);
-    epd.powerOff();
-    fullDone();
-    return REFRESH_GREY;
-  }
+  if (greyActive) return doGrey(mode, x, y, w, h, wasMatching);
   const uint8_t *fb = canvas->getBuffer();
-  bool full = mode == MODE_FULL || firstDraw;
-  if (!full && mode == MODE_AUTO) {
+  if (mode == MODE_FULL || firstDraw) return doFull(fb);
+  if (mode == MODE_AUTO) {
     int budget = partialBudget();
-    bool worn = budget == 0;
-    forCells(x, y, w, h, [&](uint16_t &c) { worn |= c >= budget; });
-    full = worn;
+    uint16_t worst = 0;
+    forCells(x, y, w, h, [&](uint16_t &c) { worst = max(worst, c); });
+    if (budget == 0 || worst >= budget) {
+      Rect r = cellsOf(x, y, w, h);
+      // Defer the clean while the cells can take more partials; never twice
+      // the budget, and not offline, where the device may sleep before it.
+      if (budget && cfg.cleanDelayS && !offlineActive() && worst < 2 * budget) {
+        pendingClean.add(r);
+        return doPartial(fb, x, y, w, h);
+      }
+      r.add(pendingClean);  // clean everything that is due in one go
+      return doArea(fb, r);
+    }
   }
-  if (full) { doFull(fb); return MODE_FULL; }
-  return doPartial(fb, x, y, w, h) ? MODE_PARTIAL : MODE_FULL;
+  return doPartial(fb, x, y, w, h);
 }
 
 uint8_t refreshBanner(int y, int h, bool full) {
-  if (greyActive || full || firstDraw || !panelMatches) return refresh(MODE_FULL, 0, 0, W, H);
+  if (firstDraw || !panelMatches) return refresh(MODE_FULL, 0, 0, W, H);
+  if (greyActive) return refresh(MODE_PARTIAL, 0, y, W, h);  // grey window
   lastRefreshMs = millis();
-  return doPartial(canvas->getBuffer(), 0, y, W, h) ? MODE_PARTIAL : MODE_FULL;
+  if (full) return doArea(canvas->getBuffer(), rectOf(0, y, W, h));
+  return doPartial(canvas->getBuffer(), 0, y, W, h);
 }
 
 // ---- Framebuffer helpers ---------------------------------------------------
@@ -156,6 +222,17 @@ void blitRegion(int x, int y, int w, int h, const uint8_t *bits, bool xorMode) {
       memcpy(dst, src, full);
       if (rem) dst[full] = (dst[full] & ~mask) | (src[full] & mask);
     }
+  }
+}
+
+// Copy (or XOR) a 2bpp region into the grey buffer. x and w multiples of 8.
+void greyBlit(int x, int y, int w, int h, const uint8_t *bits, bool xorMode) {
+  const int stride = w / 4;
+  for (int row = 0; row < h; row++) {
+    uint8_t *dst = greyBuf + (y + row) * (W / 4) + x / 4;
+    const uint8_t *src = bits + row * stride;
+    if (xorMode) for (int i = 0; i < stride; i++) dst[i] ^= src[i];
+    else memcpy(dst, src, stride);
   }
 }
 
@@ -308,6 +385,14 @@ void displayService() {
   if (localFullRefresh) {
     localFullRefresh = false;
     refresh(MODE_FULL, 0, 0, W, H);
+  }
+  // Deferred clean, once the screen has been quiet. Not while the canvas has
+  // undisplayed changes (MODE_NONE draws): they would appear only in the area.
+  if (cleanPending() && (greyActive || !panelMatches || firstDraw)) {
+    if (greyActive || firstDraw) pendingClean = Rect();
+  } else if (cleanPending() && millis() - lastRefreshMs > cfg.cleanDelayS * 1000UL && linkIdle()) {
+    lastRefreshMs = millis();
+    doArea(canvas->getBuffer(), pendingClean);
   }
   // Save once content has been stable for 15 s, and only when the panel shows
   // the canvas (the frame is the base for partials after deep sleep).

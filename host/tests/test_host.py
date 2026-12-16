@@ -275,6 +275,39 @@ class Grey(unittest.TestCase):
         dev.draw_grey(data)
         self.assertFalse(dev.ser.last_draw[5] & rt.FLAG_ZLIB)
 
+    def test_worker_grey_sends_only_changed_box(self):
+        w = self.worker(proto=6)
+        w.info["features"] = ["grey", "xor", "grey_region"]
+        first = grey_image()
+        w.draw(first, dither=False, grey=True)
+        self.assertEqual(w.dev.ser.last_draw[:4], (0, 0, rt.W, rt.H))
+        second = first.copy()
+        second.paste(0, (203, 300, 250, 333))  # x 203..249 -> box 200..256
+        r = w.draw(second, dither=False, grey=True)
+        x, y, wd, h, mode, flags, body = w.dev.ser.last_draw
+        self.assertEqual((x, y, wd, h), (200, 300, 56, 33))
+        self.assertEqual(r["region"], [200, 300, 56, 33])
+        self.assertTrue(flags & rt.FLAG_GREY2)
+        if flags & rt.FLAG_XOR:
+            body = body[4:]
+        if flags & rt.FLAG_PACKBITS:
+            body = unpackbits(body, wd // 4 * h)
+        crop = (x, y, x + wd, y + h)
+        new = rt.to_grey2(second.crop(crop), dither=False)
+        if flags & rt.FLAG_XOR:
+            old = rt.to_grey2(first.crop(crop), dither=False)
+            body = bytes(a ^ b for a, b in zip(body, old))
+        self.assertEqual(body, new)
+
+    def test_worker_grey_whole_screen_without_region_feature(self):
+        w = self.worker(proto=5)
+        first = grey_image()
+        w.draw(first, dither=False, grey=True)
+        second = first.copy()
+        second.paste(0, (203, 300, 250, 333))
+        w.draw(second, dither=False, grey=True)
+        self.assertEqual(w.dev.ser.last_draw[:4], (0, 0, rt.W, rt.H))
+
     def test_worker_grey_draw_on_grey_firmware(self):
         w = self.worker(proto=3)
         w.draw(grey_image(), dither=False, grey=True)

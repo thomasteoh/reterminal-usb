@@ -5,10 +5,10 @@
 #include <Arduino.h>
 #include <Adafruit_GFX.h>
 
-#define FW_VERSION "0.5.1"
-#define PROTO_VERSION 5  // 2: FB_CRC, timing in DRAW ACK; 3: 4-level grey;
+#define FW_VERSION "0.5.2"
+#define PROTO_VERSION 6  // 2: FB_CRC, timing in DRAW ACK; 3: 4-level grey;
                          // 4: XOR draws, gestures, melodies, LED patterns, SETTINGS, offline modes
-                         // 5: zlib draws
+                         // 5: zlib draws; 6: area cleans, grey region draws
 
 // ---- Pins (Seeed E1001 V1.2 schematic) -------------------------------------
 static const int PIN_EPD_SCK = 7, PIN_SPI_MISO = 8, PIN_EPD_MOSI = 9, PIN_EPD_CS = 10;
@@ -38,7 +38,9 @@ enum : uint8_t {
   ST_OK = 0, ST_BAD_CRC = 1, ST_BAD_LEN = 2, ST_UNKNOWN = 3,
   ST_BAD_ARGS = 4, ST_DECODE = 5, ST_NO_MEM = 6, ST_STALE = 7,
 };
-enum : uint8_t { MODE_AUTO = 0, MODE_FULL = 1, MODE_PARTIAL = 2, MODE_NONE = 3, REFRESH_GREY = 4 };
+enum : uint8_t { MODE_AUTO = 0, MODE_FULL = 1, MODE_PARTIAL = 2, MODE_NONE = 3 };
+// Refresh actually used, as reported in ACKs: MODE_FULL, MODE_PARTIAL or these.
+enum : uint8_t { REFRESH_GREY = 4, REFRESH_AREA = 5, REFRESH_GREY_AREA = 6 };
 static const uint8_t FLAG_PACKBITS = 0x01, FLAG_GREY2 = 0x02, FLAG_XOR = 0x04, FLAG_ZLIB = 0x08;
 static const uint32_t MAX_PAYLOAD = 128 * 1024;
 
@@ -77,6 +79,7 @@ struct Settings {
   int16_t partialTemp = 0;        // forced waveform temperature for partials (0 = driver's 110)
   int16_t fullTemp = 0;           // ... for full refreshes (0 = driver's 90, -1 = internal sensor)
   uint16_t panelIdleMs = 3000;    // turn panel power off this long after a partial (0 = never)
+  uint16_t cleanDelayS = 10;      // worn cells: partial now, clean them after this much quiet (0 = clean at once)
   uint16_t slideS = 300;          // SD slideshow interval
   uint16_t sdLogS = 0;            // append sensors to /log.csv on the card (0 = off)
   String wifiSsid, wifiPass, trmnlUrl, trmnlKey;
@@ -140,6 +143,8 @@ void panelAssumeCanvas();  // the panel already shows the canvas: allow partials
 void panelSleep();
 bool panelPowered();
 uint16_t ghostMax();
+bool cleanPending();  // worn cells wait for a deferred clean
+void greyBlit(int x, int y, int w, int h, const uint8_t *bits, bool xorMode);  // 2bpp region into greyBuf
 void drawCentered(const char *s, int y, const GFXfont *font);
 void drawBootScreen();
 bool packbitsDecode(const uint8_t *src, uint32_t srcLen, uint8_t *dst, uint32_t dstLen);
